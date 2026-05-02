@@ -4,7 +4,7 @@ import { MessageSquare } from 'lucide-react'
 import MessageBubble from './MessageBubble'
 import { InlineLoader } from '../common/Loader'
 
-export default function ChatWindow({ messages, loading }) {
+export default function ChatWindow({ messages, loading, onSuggest }) {
   const bottomRef = useRef(null)
 
   useEffect(() => {
@@ -31,7 +31,7 @@ export default function ChatWindow({ messages, loading }) {
           ].map((q, i) => (
             <button
               key={i}
-              onClick={() => {/* handled by parent */}}
+              onClick={() => onSuggest?.(q)}
               className="text-left px-3 py-2 bg-panel border border-border rounded text-xs text-mist hover:border-accent/30 hover:text-accent transition-all"
             >
               "{q}"

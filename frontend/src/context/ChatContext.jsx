@@ -1,14 +1,31 @@
-import { createContext, useContext, useState, useCallback, useRef } from 'react'
+import { createContext, useContext, useState, useCallback, useEffect } from 'react'
 import { chatApi } from '../api/chatApi'
+import axiosClient from '../api/axiosClient'
 
 const ChatContext = createContext(null)
+const SESSION_KEY = 'chat_session_id'
 
 export function ChatProvider({ children }) {
   const [messages, setMessages] = useState([])
   const [loading, setLoading] = useState(false)
-  const [sessionId, setSessionId] = useState(null)
+  const [sessionId, setSessionId] = useState(() => localStorage.getItem(SESSION_KEY))
   const [activeTopic, setActiveTopic] = useState(null)
-  const abortRef = useRef(null)
+
+  // Load history from DB on mount if we have a session
+  useEffect(() => {
+    if (!sessionId) return
+    axiosClient.get(`/api/chat/history/${sessionId}`)
+      .then(({ data }) => {
+        if (data.messages?.length) {
+          const restored = data.messages.flatMap(m => [
+            { role: 'user', content: m.message, timestamp: m.timestamp },
+            { role: 'assistant', content: m.response, timestamp: m.timestamp },
+          ])
+          setMessages(restored)
+        }
+      })
+      .catch(() => {}) // silently fail if no history
+  }, []) // run once on mount
 
   const sendMessage = useCallback(async (message, topic = null) => {
     const userMsg = { role: 'user', content: message, timestamp: new Date().toISOString() }
@@ -17,7 +34,10 @@ export function ChatProvider({ children }) {
 
     try {
       const { data } = await chatApi.sendMessage(message, sessionId, topic || activeTopic)
-      if (!sessionId) setSessionId(data.session_id)
+      if (!sessionId) {
+        setSessionId(data.session_id)
+        localStorage.setItem(SESSION_KEY, data.session_id)
+      }
 
       const assistantMsg = {
         role: 'assistant',
@@ -43,6 +63,7 @@ export function ChatProvider({ children }) {
   const clearChat = useCallback(() => {
     setMessages([])
     setSessionId(null)
+    localStorage.removeItem(SESSION_KEY)
   }, [])
 
   return (

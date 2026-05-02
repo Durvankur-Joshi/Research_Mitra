@@ -25,13 +25,14 @@ async def update_job(job_id: str, result: dict):
 
 async def get_job(job_id: str):
     client = get_supabase_client()
-
-    response = (
-        client.table(TABLE)
-        .select("*")
-        .eq("id", job_id)
-        .single()
-        .execute()
-    )
-
-    return response.data
+    try:
+        response = (
+            client.table(TABLE)
+            .select("*")
+            .eq("id", job_id)
+            .single()
+            .execute()
+        )
+        return response.data
+    except Exception:
+        return {"status": "not_found", "result": None}

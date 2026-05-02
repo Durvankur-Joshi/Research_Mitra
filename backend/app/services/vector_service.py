@@ -6,23 +6,18 @@ from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-
 async def store_chunks(
     chunks: List[str],
     title: str,
     source: str,
     topic: str,
 ) -> int:
-    """
-    Embed chunks and store them in the vector DB.
-    Returns number of records inserted.
-    """
     if not chunks:
         return 0
-     
-    chunks = chunks[:5]
-    embeddings = embed_texts(chunks)
 
+    # DELETE the line: chunks = chunks[:5]
+
+    embeddings = embed_texts(chunks)
     records = []
     for i, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
         records.append({
@@ -32,7 +27,6 @@ async def store_chunks(
             "topic": topic,
             "embedding": embedding,
         })
-
     return await upsert_paper_vectors(records)
 
 

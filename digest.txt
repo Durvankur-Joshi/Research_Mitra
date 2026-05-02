@@ -1,5 +1,6 @@
 Directory structure:
 └── research_assistant_backend/
+    ├── Readme.md
     ├── backend/
     │   ├── README.md
     │   ├── requirements.txt
@@ -47,6 +48,7 @@ Directory structure:
     │       │   ├── clustering_service.py
     │       │   ├── embedding_service.py
     │       │   ├── insight_service.py
+    │       │   ├── job_service.py
     │       │   ├── langgraph_service.py
     │       │   ├── pdf_service.py
     │       │   ├── pdf_vector_service.py
@@ -142,6 +144,39 @@ Directory structure:
                 ├── constants.js
                 ├── formatters.js
                 └── helpers.js
+
+================================================
+FILE: Readme.md
+================================================
+⚙️ Setup Instructions
+Backend Setup
+Navigate to backend folder: cd backend
+
+Create Virtual Environment: python -m venv venv
+
+Activate Environment:
+
+Windows: venv\\Scripts\\activate
+
+Mac/Linux: source venv/bin/activate
+
+Install Dependencies: pip install -r requirements.txt
+
+Environment Variables: Create a .env file based on .env.example with your GEMINI_API_KEY, TAVILY_API_KEY, and Supabase credentials.
+
+Database Migration: Run the SQL schema provided in backend/app/db/models.py in your Supabase SQL Editor.
+
+Run Server: uvicorn app.main:app --reload
+
+Frontend Setup
+Navigate to frontend folder: cd frontend
+
+Install Packages: npm install
+
+Run Development Server: npm run dev
+
+Access App: Open http://localhost:5173 in your browser.
+
 
 ================================================
 FILE: backend/README.md
@@ -542,7 +577,7 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
-async def run_topic_analysis(topic: str, max_results: int = 10) -> Dict[str, Any]:
+async def run_topic_analysis(topic: str, max_results: int = 3) -> Dict[str, Any]:
     """
     Full topic research pipeline:
     Fetch â†’ Clean â†’ Chunk â†’ Embed â†’ Store â†’ Cluster â†’ Analyze
@@ -918,7 +953,6 @@ def get_supabase_admin_client() -> Client:
         settings.SUPABASE_URL,
         settings.SUPABASE_SERVICE_ROLE_KEY
     )
-    print(settings.SUPABASE_SERVICE_ROLE_KEY[:15])
 
 
 ================================================
@@ -1267,6 +1301,7 @@ from app.models.schema import ChatRequest, ChatResponse
 from app.agents.chat_agent import answer_question
 from app.core.security import get_optional_user
 from app.utils.logger import get_logger
+from app.services.chat_service import get_session_history
 
 router = APIRouter()
 logger = get_logger(__name__)
@@ -1303,6 +1338,11 @@ async def chat(
         raise HTTPException(status_code=500, detail=f"Chat failed: {str(e)}")
 
 
+@router.get("/chat/history/{session_id}")
+async def get_history(session_id: str, user=Depends(get_optional_user)):
+    history = await get_session_history(session_id, limit=50)
+    return {"session_id": session_id, "messages": history}
+
 
 ================================================
 FILE: backend/app/routes/health.py
@@ -1330,11 +1370,11 @@ async def health_check():
 
     # Check embedding model
     try:
-        from app.services.embedding_service import get_embedding_model
-        get_embedding_model()
-        services["embeddings"] = "ok"
+      from app.services.embedding_service import embed_single
+      embed_single("health check")
+      services["embeddings"] = "ok"
     except Exception as e:
-        services["embeddings"] = f"error: {str(e)[:50]}"
+      services["embeddings"] = f"error: {str(e)[:50]}"
 
     overall = "healthy" if all(v == "ok" for v in services.values()) else "degraded"
 
@@ -1345,69 +1385,57 @@ async def health_check():
 ================================================
 FILE: backend/app/routes/research.py
 ================================================
-from fastapi import APIRouter, HTTPException, Depends
-from app.models.schema import TopicRequest, ResearchAnalysisResponse, ClusterSchema
+from fastapi import APIRouter, HTTPException, BackgroundTasks
+from app.models.schema import TopicRequest
 from app.agents.research_agent import run_topic_analysis
-from app.agents.gap_detector_agent import detect_gaps
-from app.agents.summarizer_agent import summarize_research
-from app.core.security import get_optional_user
+from app.services.job_service import create_job, update_job, get_job
 from app.utils.logger import get_logger
 
 router = APIRouter()
 logger = get_logger(__name__)
 
 
-@router.post("/analyze-topic", response_model=ResearchAnalysisResponse)
+async def process_analysis(job_id: str, topic: str):
+    try:
+        result = await run_topic_analysis(topic, max_results=3)
+        await update_job(job_id, result)
+    except Exception as e:
+        logger.error(f"Background analysis failed: {e}")
+        # Mark the job as failed so the frontend stops polling
+        client = get_supabase_client()
+        client.table("analysis_jobs").update({
+            "status": "failed",
+            "result": {"error": str(e)}
+        }).eq("id", job_id).execute()
+
+@router.post("/analyze-topic")
 async def analyze_topic(
     body: TopicRequest,
-    user=Depends(get_optional_user),
+    background_tasks: BackgroundTasks
 ):
-    """
-    Full research analysis pipeline:
-    Tavily â†’ Clean â†’ Chunk â†’ Embed â†’ Store â†’ Cluster â†’ Gap Analysis â†’ Summary
-    """
-    logger.info(f"Analyzing topic: {body.topic}")
-
     try:
-        # Step 1: Fetch, store, cluster
-        result = await run_topic_analysis(body.topic, max_results=body.max_results)
+        job = await create_job(body.topic)
 
-        clusters = result["clusters"]
-        analysis = result["analysis"]
-
-        # Step 2: Gap detection (single Gemini call if needed)
-        gap_result = await detect_gaps(body.topic, clusters)
-
-        # Step 3: Summary + insights (ONE Gemini call for all clusters)
-        summary_result = await summarize_research(body.topic, clusters, analysis)
-
-        # Build response
-        cluster_schemas = [
-            ClusterSchema(
-                cluster_id=c["cluster_id"],
-                label=c["label"],
-                papers=c["papers"],
-                paper_count=c["paper_count"],
-                status=c["status"],
-            )
-            for c in clusters
-        ]
-
-        return ResearchAnalysisResponse(
-            topic=body.topic,
-            total_papers=len(result["papers"]),
-            clusters=cluster_schemas,
-            summary=summary_result["summary"],
-            gaps=gap_result.get("gaps", []),
-            insights=summary_result["insights"],
+        background_tasks.add_task(
+            process_analysis,
+            job["id"],
+            body.topic
         )
 
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except Exception as e:
-        logger.error(f"Analysis error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Analysis failed: {str(e)}")
+        return {
+            "job_id": job["id"],
+            "status": "processing"
+        }
 
+    except Exception as e:
+        logger.error(f"Analysis error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/job-status/{job_id}")
+async def job_status(job_id: str):
+    job = await get_job(job_id)
+    return job
 
 
 ================================================
@@ -1650,44 +1678,29 @@ def _generate_cluster_label(titles: List[str]) -> str:
 ================================================
 FILE: backend/app/services/embedding_service.py
 ================================================
-from typing import List
 from sentence_transformers import SentenceTransformer
-from app.core.config import settings
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-_model: SentenceTransformer = None
+# LOAD ONLY ONCE
+logger.info("Loading embedding model: all-MiniLM-L6-v2")
+model = SentenceTransformer("all-MiniLM-L6-v2")
+logger.info("Embedding model loaded")
 
 
-def get_embedding_model() -> SentenceTransformer:
-    global _model
-    if _model is None:
-        logger.info(f"Loading embedding model: {settings.EMBEDDING_MODEL}")
-        _model = SentenceTransformer(settings.EMBEDDING_MODEL)
-        logger.info("Embedding model loaded")
-    return _model
-
-
-def embed_texts(texts: List[str]) -> List[List[float]]:
+def embed_texts(texts):
     """
-    Generate embeddings for a list of text strings.
-    Returns list of float vectors.
+    Generate embeddings for list of texts.
     """
-    if not texts:
-        return []
-
-    model = get_embedding_model()
-    embeddings = model.encode(texts, convert_to_numpy=True, show_progress_bar=False)
-    return embeddings.tolist()
+    return model.encode(texts).tolist()
 
 
-def embed_single(text: str) -> List[float]:
-    """Embed a single string."""
-    if not text.strip():
-        raise ValueError("Cannot embed empty text")
-    return embed_texts([text])[0]
-
+def embed_single(text):
+    """
+    Generate embedding for single text.
+    """
+    return model.encode(text).tolist()
 
 
 ================================================
@@ -1723,6 +1736,49 @@ def build_insights(
 
     return insights
 
+
+
+================================================
+FILE: backend/app/services/job_service.py
+================================================
+from app.db.supabase import get_supabase_client
+
+TABLE = "analysis_jobs"
+
+
+async def create_job(topic: str):
+    client = get_supabase_client()
+
+    response = client.table(TABLE).insert({
+        "topic": topic,
+        "status": "processing"
+    }).execute()
+
+    return response.data[0]
+
+
+async def update_job(job_id: str, result: dict):
+    client = get_supabase_client()
+
+    client.table(TABLE).update({
+        "status": "completed",
+        "result": result
+    }).eq("id", job_id).execute()
+
+
+async def get_job(job_id: str):
+    client = get_supabase_client()
+    try:
+        response = (
+            client.table(TABLE)
+            .select("*")
+            .eq("id", job_id)
+            .single()
+            .execute()
+        )
+        return response.data
+    except Exception:
+        return {"status": "not_found", "result": None}
 
 
 ================================================
@@ -1954,12 +2010,37 @@ async def store_pdf_chunks(chunks, pdf_id):
 ================================================
 FILE: backend/app/services/rag_service.py
 ================================================
+# backend/app/services/rag_service.py
 from typing import List, Optional, Dict, Any
 from app.services.vector_service import search_similar
+from app.db.supabase import get_supabase_client
+from app.services.embedding_service import embed_single
 from app.core.config import settings
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+async def _search_pdf_chunks(query_embedding: List[float], top_k: int) -> List[Dict[str, Any]]:
+    """Search uploaded PDF chunks via pgvector RPC."""
+    client = get_supabase_client()
+    try:
+        response = client.rpc("match_pdf_chunks", {
+            "query_embedding": query_embedding,
+            "match_count": top_k,
+        }).execute()
+        results = []
+        for r in (response.data or []):
+            results.append({
+                "content": r.get("chunk_text", ""),
+                "source": f"PDF:{r.get('pdf_id', 'uploaded')}",
+                "title": r.get("pdf_id", "Uploaded PDF"),
+                "similarity": r.get("similarity", 0.0),
+            })
+        return results
+    except Exception as e:
+        logger.error(f"PDF chunk search failed: {e}")
+        return []
 
 
 async def retrieve_context(
@@ -1967,35 +2048,38 @@ async def retrieve_context(
     topic: Optional[str] = None,
     top_k: int = None,
 ) -> List[Dict[str, Any]]:
-    """
-    Retrieve the most relevant document chunks for a query via vector similarity.
-    Returns list of { content, source, title, similarity }.
-    """
     top_k = top_k or settings.TOP_K_RESULTS
-    results = await search_similar(query, top_k=top_k, topic=topic)
+    query_embedding = embed_single(query)
 
-    # Normalize keys for prompt building
-    context = []
-    for r in results:
-        context.append({
+    # Search both papers table and pdf_chunks table
+    paper_results = await search_similar(query, top_k=top_k, topic=topic)
+    pdf_results = await _search_pdf_chunks(query_embedding, top_k)
+
+    paper_context = [
+        {
             "content": r.get("content", ""),
             "source": r.get("source", ""),
             "title": r.get("title", ""),
             "similarity": r.get("similarity", 0.0),
-        })
+        }
+        for r in paper_results
+    ]
 
-    logger.info(f"Retrieved {len(context)} context chunks for query: {query[:60]}")
+    # Merge, sort by similarity, take top_k
+    combined = paper_context + pdf_results
+    combined.sort(key=lambda x: x["similarity"], reverse=True)
+    context = combined[:top_k]
+
+    logger.info(f"Retrieved {len(context)} context chunks ({len(paper_context)} papers, {len(pdf_results)} pdf) for: {query[:60]}")
     return context
 
 
 def format_context_for_prompt(chunks: List[Dict[str, Any]]) -> str:
-    """Format retrieved chunks into a single context block."""
     parts = []
     for chunk in chunks:
         source = chunk.get("source") or chunk.get("title", "Unknown")
         parts.append(f"[Source: {source}]\n{chunk['content']}")
     return "\n\n---\n\n".join(parts)
-
 
 
 ================================================
@@ -2122,22 +2206,18 @@ from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-
 async def store_chunks(
     chunks: List[str],
     title: str,
     source: str,
     topic: str,
 ) -> int:
-    """
-    Embed chunks and store them in the vector DB.
-    Returns number of records inserted.
-    """
     if not chunks:
         return 0
 
-    embeddings = embed_texts(chunks)
+    # DELETE the line: chunks = chunks[:5]
 
+    embeddings = embed_texts(chunks)
     records = []
     for i, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
         records.append({
@@ -2147,7 +2227,6 @@ async def store_chunks(
             "topic": topic,
             "embedding": embedding,
         })
-
     return await upsert_paper_vectors(records)
 
 
@@ -2955,8 +3034,11 @@ FILE: frontend/src/api/researchApi.js
 import axiosClient from './axiosClient'
 
 export const researchApi = {
-  analyzeTopic: (topic, maxResults = 10) =>
+  analyzeTopic: (topic, maxResults = 3) =>
     axiosClient.post('/api/analyze-topic', { topic, max_results: maxResults }),
+  
+  getJobStatus: (jobId) =>
+    axiosClient.get(`/api/job-status/${jobId}`),
 
   getHealth: () =>
     axiosClient.get('/api/health'),
@@ -3284,7 +3366,7 @@ import { MessageSquare } from 'lucide-react'
 import MessageBubble from './MessageBubble'
 import { InlineLoader } from '../common/Loader'
 
-export default function ChatWindow({ messages, loading }) {
+export default function ChatWindow({ messages, loading, onSuggest }) {
   const bottomRef = useRef(null)
 
   useEffect(() => {
@@ -3311,7 +3393,7 @@ export default function ChatWindow({ messages, loading }) {
           ].map((q, i) => (
             <button
               key={i}
-              onClick={() => {/* handled by parent */}}
+              onClick={() => onSuggest?.(q)}
               className="text-left px-3 py-2 bg-panel border border-border rounded text-xs text-mist hover:border-accent/30 hover:text-accent transition-all"
             >
               "{q}"
@@ -4636,11 +4718,18 @@ export function AuthProvider({ children }) {
 
   const login = useCallback(async (email, password) => {
     const { data } = await authApi.login(email, password)
-    const { access_token, user: userData } = data
-    localStorage.setItem('auth_token', access_token)
-    localStorage.setItem('auth_user', JSON.stringify(userData))
-    setToken(access_token)
-    setUser(userData)
+
+    const authData = {
+      user_id: data.user_id,
+      email: email,
+    }
+
+    localStorage.setItem('auth_token', data.access_token)
+    localStorage.setItem('auth_user', JSON.stringify(authData))
+
+    setToken(data.access_token)
+    setUser(authData)
+
     return data
   }, [])
 
@@ -4672,17 +4761,34 @@ export const useAuth = () => {
 ================================================
 FILE: frontend/src/context/ChatContext.jsx
 ================================================
-import { createContext, useContext, useState, useCallback, useRef } from 'react'
+import { createContext, useContext, useState, useCallback, useEffect } from 'react'
 import { chatApi } from '../api/chatApi'
+import axiosClient from '../api/axiosClient'
 
 const ChatContext = createContext(null)
+const SESSION_KEY = 'chat_session_id'
 
 export function ChatProvider({ children }) {
   const [messages, setMessages] = useState([])
   const [loading, setLoading] = useState(false)
-  const [sessionId, setSessionId] = useState(null)
+  const [sessionId, setSessionId] = useState(() => localStorage.getItem(SESSION_KEY))
   const [activeTopic, setActiveTopic] = useState(null)
-  const abortRef = useRef(null)
+
+  // Load history from DB on mount if we have a session
+  useEffect(() => {
+    if (!sessionId) return
+    axiosClient.get(`/api/chat/history/${sessionId}`)
+      .then(({ data }) => {
+        if (data.messages?.length) {
+          const restored = data.messages.flatMap(m => [
+            { role: 'user', content: m.message, timestamp: m.timestamp },
+            { role: 'assistant', content: m.response, timestamp: m.timestamp },
+          ])
+          setMessages(restored)
+        }
+      })
+      .catch(() => {}) // silently fail if no history
+  }, []) // run once on mount
 
   const sendMessage = useCallback(async (message, topic = null) => {
     const userMsg = { role: 'user', content: message, timestamp: new Date().toISOString() }
@@ -4691,7 +4797,10 @@ export function ChatProvider({ children }) {
 
     try {
       const { data } = await chatApi.sendMessage(message, sessionId, topic || activeTopic)
-      if (!sessionId) setSessionId(data.session_id)
+      if (!sessionId) {
+        setSessionId(data.session_id)
+        localStorage.setItem(SESSION_KEY, data.session_id)
+      }
 
       const assistantMsg = {
         role: 'assistant',
@@ -4717,6 +4826,7 @@ export function ChatProvider({ children }) {
   const clearChat = useCallback(() => {
     setMessages([])
     setSessionId(null)
+    localStorage.removeItem(SESSION_KEY)
   }, [])
 
   return (
@@ -4739,10 +4849,13 @@ export const useChat = () => {
 ================================================
 FILE: frontend/src/context/ResearchContext.jsx
 ================================================
-import { createContext, useContext, useState, useCallback } from 'react'
+import { createContext, useContext, useState, useCallback, useEffect } from 'react'
 import { researchApi } from '../api/researchApi'
 
+import { buildGraphData } from '../utils/helpers'
+
 const ResearchContext = createContext(null)
+const STORAGE_KEY = 'research_results'
 
 export function ResearchProvider({ children }) {
   const [results, setResults] = useState(null)
@@ -4751,15 +4864,53 @@ export function ResearchProvider({ children }) {
   const [currentTopic, setCurrentTopic] = useState('')
   const [history, setHistory] = useState([])
 
+  // Restore from localStorage on mount
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY)
+      if (saved) {
+        const { results: r, currentTopic: t, history: h } = JSON.parse(saved)
+        if (r) setResults(r)
+        if (t) setCurrentTopic(t)
+        if (h) setHistory(h)
+      }
+    } catch { }
+  }, [])
+
   const analyzeTopic = useCallback(async (topic, maxResults = 10) => {
     setLoading(true)
     setError(null)
     setCurrentTopic(topic)
     try {
-      const { data } = await researchApi.analyzeTopic(topic, maxResults)
-      setResults(data)
-      setHistory(prev => [{ topic, timestamp: new Date().toISOString(), data }, ...prev.slice(0, 9)])
-      return data
+      const { data: jobData } = await researchApi.analyzeTopic(topic, maxResults)
+      const jobId = jobData.job_id
+
+      // Poll until done
+      let result = null
+      for (let i = 0; i < 60; i++) {
+        await new Promise(r => setTimeout(r, 3000))
+        const { data: job } = await researchApi.getJobStatus(jobId)
+        if (job?.status === 'completed' && job.result) {
+          result = job.result
+          break
+        }
+        if (job?.status === 'failed') {
+          throw new Error(job.result?.error || 'Analysis failed on server')
+        }
+      }
+      if (!result) throw new Error('Analysis timed out after 3 minutes')
+
+      // Build graphData so GraphPage works without re-fetching
+      const graphData = buildGraphData(result.clusters ?? [])
+      const enriched = { ...result, graphData, topic }
+
+      setResults(enriched)
+      const newHistory = [{ topic, timestamp: new Date().toISOString() }, ...history.slice(0, 9)]
+      setHistory(newHistory)
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        results: enriched, currentTopic: topic, history: newHistory
+      }))
+      return enriched
     } catch (err) {
       const msg = err.response?.data?.detail || err.message || 'Analysis failed'
       setError(msg)
@@ -4767,12 +4918,13 @@ export function ResearchProvider({ children }) {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [history])
 
   const clearResults = useCallback(() => {
     setResults(null)
     setError(null)
     setCurrentTopic('')
+    localStorage.removeItem(STORAGE_KEY)
   }, [])
 
   return (
@@ -4813,30 +4965,46 @@ export { useResearch } from '../context/ResearchContext'
 ================================================
 FILE: frontend/src/hooks/useUpload.js
 ================================================
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useEffect } from 'react'
 import { uploadApi } from '../api/uploadApi'
 
+const UPLOADS_KEY = 'uploaded_pdfs'
+
 export function useUpload() {
-  const [uploads, setUploads] = useState([])
+  const [uploads, setUploads] = useState(() => {
+    try {
+      const saved = localStorage.getItem(UPLOADS_KEY)
+      return saved ? JSON.parse(saved) : []
+    } catch { return [] }
+  })
   const [uploading, setUploading] = useState(false)
+
+  const persist = (list) => {
+    // Only persist completed uploads (not in-progress ones)
+    const done = list.filter(u => u.status === 'done')
+    localStorage.setItem(UPLOADS_KEY, JSON.stringify(done))
+  }
 
   const uploadFile = useCallback(async (file, topic = 'general') => {
     const id = Date.now()
-    setUploads(prev => [...prev, { id, name: file.name, progress: 0, status: 'uploading', topic }])
+    setUploads(prev => {
+      const next = [...prev, { id, name: file.name, progress: 0, status: 'uploading', topic }]
+      return next
+    })
     setUploading(true)
 
     try {
       const { data } = await uploadApi.uploadPdf(file, topic, (progress) => {
         setUploads(prev => prev.map(u => u.id === id ? { ...u, progress } : u))
       })
-      setUploads(prev => prev.map(u =>
-        u.id === id ? { ...u, progress: 100, status: 'done', result: data } : u
-      ))
+      setUploads(prev => {
+        const next = prev.map(u => u.id === id ? { ...u, progress: 100, status: 'done', result: data } : u)
+        persist(next)
+        return next
+      })
       return data
     } catch (err) {
-      setUploads(prev => prev.map(u =>
-        u.id === id ? { ...u, status: 'error', error: err.message } : u
-      ))
+      setUploads(prev => prev.map(u => u.id === id ? { ...u, status: 'error', error: err.message } : u))
       throw err
     } finally {
       setUploading(false)
@@ -4844,7 +5012,11 @@ export function useUpload() {
   }, [])
 
   const removeUpload = useCallback((id) => {
-    setUploads(prev => prev.filter(u => u.id !== id))
+    setUploads(prev => {
+      const next = prev.filter(u => u.id !== id)
+      persist(next)
+      return next
+    })
   }, [])
 
   return { uploads, uploading, uploadFile, removeUpload }
@@ -4931,7 +5103,7 @@ export default function ChatPage() {
       </motion.div>
 
       {/* Chat window fills remaining space */}
-      <ChatWindow messages={messages} loading={loading} />
+      <ChatWindow messages={messages} loading={loading} onSuggest={handleSend} />
 
       {/* Input pinned at bottom */}
       <ChatInput onSend={handleSend} loading={loading} />
@@ -4945,47 +5117,81 @@ FILE: frontend/src/pages/DashboardPage.jsx
 ================================================
 import { useState } from 'react'
 import { motion } from 'framer-motion'
-import { Search, Loader2, RefreshCw, History, ArrowRight } from 'lucide-react'
-import { useResearch } from '../hooks/useResearch'
+import {
+  Search,
+  Loader2,
+  RefreshCw,
+  History,
+  ArrowRight
+} from 'lucide-react'
+
 import StatsCards from '../components/dashboard/StatsCards'
 import TrendChart from '../components/dashboard/TrendsChart'
 import GapList from '../components/dashboard/GapList'
 import ResearchSummary from '../components/dashboard/ResearchSummary'
 import InsightCards from '../components/dashboard/InsightCard'
+
 import ErrorMessage from '../components/common/ErrorMessage'
 import EmptyState from '../components/common/Emptystate'
 
-export default function DashboardPage() {
-  const { results, loading, error, currentTopic, history, analyzeTopic, clearResults } = useResearch()
-  const [topic, setTopic] = useState('')
-  const [maxResults, setMaxResults] = useState(10)
+import { useResearch } from '../hooks/useResearch'
 
+export default function DashboardPage() {
+  // â”€â”€ Context (shared with GraphPage, persists across reloads) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  const {
+    results,
+    loading,
+    error,
+    currentTopic,
+    history,
+    analyzeTopic,
+    clearResults,
+  } = useResearch()
+
+  // â”€â”€ Local UI state only (not shared) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  const [topic, setTopic] = useState('')
+  const [maxResults, setMaxResults] = useState(5)
+
+  // â”€â”€ Handlers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const handleAnalyze = async (e) => {
     e?.preventDefault()
-    const t = topic.trim()
-    if (!t || loading) return
-    await analyzeTopic(t, maxResults).catch(() => {})
+    const trimmedTopic = topic.trim()
+    if (!trimmedTopic || loading) return
+    try {
+      await analyzeTopic(trimmedTopic, maxResults)
+    } catch {
+      // error state is already set inside ResearchContext
+    }
   }
 
   const handleHistoryClick = (item) => {
     setTopic(item.topic)
-    analyzeTopic(item.topic, 10).catch(() => {})
+    analyzeTopic(item.topic, maxResults).catch(() => {})
   }
 
+  // â”€â”€ Derived display data â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const clusters = results?.clusters || []
-  const papers = results?.papers || []
-  const summary = results?.analysis?.summary || results?.summary || ''
-  const gapText = results?.analysis?.gap_analysis || ''
+  const papers   = results?.papers   || []
+  const summary  = results?.analysis?.summary || results?.summary || ''
+  const gapText  = results?.analysis?.gap_analysis || ''
   const insights = results?.analysis?.insights || results?.insights || []
 
+  // â”€â”€ Render â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   return (
     <div className="flex-1 overflow-y-auto">
       <div className="max-w-6xl mx-auto px-6 py-8 space-y-8">
 
         {/* Header */}
-        <motion.div initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }}>
-          <h1 className="font-display font-800 text-2xl text-text-primary">Research Dashboard</h1>
-          <p className="text-sm text-mist mt-1">Analyze any topic to uncover papers, clusters, and gaps</p>
+        <motion.div
+          initial={{ opacity: 0, y: -10 }}
+          animate={{ opacity: 1, y: 0 }}
+        >
+          <h1 className="font-display font-bold text-2xl text-text-primary">
+            Research Dashboard
+          </h1>
+          <p className="text-sm text-mist mt-1">
+            Analyze any topic to uncover papers, clusters, and gaps
+          </p>
         </motion.div>
 
         {/* Search bar */}
@@ -4997,9 +5203,14 @@ export default function DashboardPage() {
           className="flex gap-3 items-end"
         >
           <div className="flex-1">
-            <label className="stat-label block mb-1.5">Research Topic</label>
+            <label className="stat-label block mb-1.5">
+              Research Topic
+            </label>
             <div className="relative">
-              <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-mist" />
+              <Search
+                size={14}
+                className="absolute left-3 top-1/2 -translate-y-1/2 text-mist"
+              />
               <input
                 type="text"
                 value={topic}
@@ -5012,14 +5223,18 @@ export default function DashboardPage() {
           </div>
 
           <div className="shrink-0">
-            <label className="stat-label block mb-1.5">Max Papers</label>
+            <label className="stat-label block mb-1.5">
+              Max Papers
+            </label>
             <select
               value={maxResults}
               onChange={e => setMaxResults(Number(e.target.value))}
               className="input-field w-24"
               disabled={loading}
             >
-              {[5, 10, 15, 20].map(n => <option key={n} value={n}>{n}</option>)}
+              {[3, 5, 10].map(n => (
+                <option key={n} value={n}>{n}</option>
+              ))}
             </select>
           </div>
 
@@ -5028,10 +5243,17 @@ export default function DashboardPage() {
             disabled={!topic.trim() || loading}
             className="btn-primary flex items-center gap-2 shrink-0 h-[42px]"
           >
-            {loading
-              ? <><Loader2 size={14} className="animate-spin" />Analyzing...</>
-              : <><Search size={14} />Analyze</>
-            }
+            {loading ? (
+              <>
+                <Loader2 size={14} className="animate-spin" />
+                Analyzing...
+              </>
+            ) : (
+              <>
+                <Search size={14} />
+                Analyze
+              </>
+            )}
           </button>
 
           {results && (
@@ -5040,17 +5262,40 @@ export default function DashboardPage() {
               onClick={clearResults}
               className="btn-ghost flex items-center gap-2 shrink-0 h-[42px]"
             >
-              <RefreshCw size={14} /> Clear
+              <RefreshCw size={14} />
+              Clear
             </button>
           )}
         </motion.form>
+
+        {/* Loading State */}
+        {loading && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            className="card text-center py-14"
+          >
+            <div className="w-14 h-14 border-2 border-accent border-t-transparent rounded-full animate-spin mx-auto mb-6" />
+            <h3 className="font-display text-xl text-text-primary mb-2">
+              AI Research Analysis Running...
+            </h3>
+            <p className="text-sm text-mist max-w-lg mx-auto">
+              Fetching research papers, generating embeddings,
+              clustering topics, detecting gaps, and creating
+              AI-powered summaries.
+            </p>
+          </motion.div>
+        )}
 
         {/* Error */}
         {error && <ErrorMessage message={error} />}
 
         {/* History pills */}
         {!results && !loading && history.length > 0 && (
-          <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+          >
             <div className="flex items-center gap-2 mb-2">
               <History size={12} className="text-mist" />
               <p className="stat-label">Recent Topics</p>
@@ -5063,14 +5308,17 @@ export default function DashboardPage() {
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-panel border border-border rounded hover:border-accent/40 hover:text-accent transition-all text-xs font-mono text-mist group"
                 >
                   {item.topic}
-                  <ArrowRight size={10} className="opacity-0 group-hover:opacity-100 transition-opacity" />
+                  <ArrowRight
+                    size={10}
+                    className="opacity-0 group-hover:opacity-100 transition-opacity"
+                  />
                 </button>
               ))}
             </div>
           </motion.div>
         )}
 
-        {/* Empty state */}
+        {/* Empty State */}
         {!results && !loading && (
           <EmptyState
             icon={Search}
@@ -5087,13 +5335,15 @@ export default function DashboardPage() {
             transition={{ delay: 0.1 }}
             className="space-y-6"
           >
-            {/* Topic badge */}
+            {/* Topic label */}
             <div className="flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-signal animate-pulse" />
               <span className="text-xs font-mono text-signal uppercase tracking-widest">
                 Results for:
               </span>
-              <span className="text-sm font-display font-600 text-text-primary">{currentTopic}</span>
+              <span className="text-sm font-display font-semibold text-text-primary">
+                {currentTopic}
+              </span>
             </div>
 
             <StatsCards results={results} />
@@ -5104,13 +5354,16 @@ export default function DashboardPage() {
             </div>
 
             <ResearchSummary summary={summary} papers={papers} />
+
             <InsightCards insights={insights} />
           </motion.div>
         )}
+
       </div>
     </div>
   )
 }
+
 
 
 ================================================

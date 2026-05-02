@@ -3,6 +3,7 @@ from app.models.schema import ChatRequest, ChatResponse
 from app.agents.chat_agent import answer_question
 from app.core.security import get_optional_user
 from app.utils.logger import get_logger
+from app.services.chat_service import get_session_history
 
 router = APIRouter()
 logger = get_logger(__name__)
@@ -37,3 +38,9 @@ async def chat(
     except Exception as e:
         logger.error(f"Chat error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Chat failed: {str(e)}")
+
+
+@router.get("/chat/history/{session_id}")
+async def get_history(session_id: str, user=Depends(get_optional_user)):
+    history = await get_session_history(session_id, limit=50)
+    return {"session_id": session_id, "messages": history}

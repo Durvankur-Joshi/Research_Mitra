@@ -24,4 +24,3 @@ def get_supabase_admin_client() -> Client:
         settings.SUPABASE_URL,
         settings.SUPABASE_SERVICE_ROLE_KEY
     )
-    print(settings.SUPABASE_SERVICE_ROLE_KEY[:15])

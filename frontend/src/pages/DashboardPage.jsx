@@ -8,8 +8,6 @@ import {
   ArrowRight
 } from 'lucide-react'
 
-import { researchApi } from '../api/researchApi'
-
 import StatsCards from '../components/dashboard/StatsCards'
 import TrendChart from '../components/dashboard/TrendsChart'
 import GapList from '../components/dashboard/GapList'
@@ -19,123 +17,49 @@ import InsightCards from '../components/dashboard/InsightCard'
 import ErrorMessage from '../components/common/ErrorMessage'
 import EmptyState from '../components/common/Emptystate'
 
+import { useResearch } from '../hooks/useResearch'
+
 export default function DashboardPage() {
+  // ── Context (shared with GraphPage, persists across reloads) ──────────────
+  const {
+    results,
+    loading,
+    error,
+    currentTopic,
+    history,
+    analyzeTopic,
+    clearResults,
+  } = useResearch()
+
+  // ── Local UI state only (not shared) ─────────────────────────────────────
   const [topic, setTopic] = useState('')
   const [maxResults, setMaxResults] = useState(5)
 
-  const [results, setResults] = useState(null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState(null)
-
-  const [currentTopic, setCurrentTopic] = useState('')
-  const [history, setHistory] = useState([])
-
+  // ── Handlers ─────────────────────────────────────────────────────────────
   const handleAnalyze = async (e) => {
     e?.preventDefault()
-
     const trimmedTopic = topic.trim()
-
     if (!trimmedTopic || loading) return
-
     try {
-      setLoading(true)
-      setError(null)
-      setResults(null)
-
-      setCurrentTopic(trimmedTopic)
-
-      // Save history
-      setHistory(prev => {
-        const exists = prev.find(item => item.topic === trimmedTopic)
-
-        if (exists) return prev
-
-        return [{ topic: trimmedTopic }, ...prev].slice(0, 5)
-      })
-
-      // STEP 1 — START ANALYSIS
-      const response = await researchApi.analyzeTopic(
-        trimmedTopic,
-        maxResults
-      )
-
-      const jobId = response.data.job_id
-
-      // STEP 2 — POLLING
-      const pollInterval = setInterval(async () => {
-        try {
-          const jobResponse = await researchApi.getJobStatus(jobId)
-
-          const job = jobResponse.data
-
-          if (job.status === 'completed') {
-            clearInterval(pollInterval)
-
-            setResults(job.result)
-            setLoading(false)
-          }
-
-          if (job.status === 'failed') {
-            clearInterval(pollInterval)
-
-            setLoading(false)
-            setError('Analysis failed')
-          }
-
-        } catch (err) {
-          clearInterval(pollInterval)
-
-          console.error(err)
-
-          setLoading(false)
-          setError('Failed fetching analysis status')
-        }
-      }, 5000)
-
-    } catch (err) {
-      console.error(err)
-
-      setLoading(false)
-
-      setError(
-        err?.response?.data?.detail ||
-        'Analysis failed'
-      )
+      await analyzeTopic(trimmedTopic, maxResults)
+    } catch {
+      // error state is already set inside ResearchContext
     }
   }
 
-  const handleHistoryClick = async (item) => {
+  const handleHistoryClick = (item) => {
     setTopic(item.topic)
-
-    const fakeEvent = {
-      preventDefault: () => { }
-    }
-
-    await handleAnalyze(fakeEvent)
+    analyzeTopic(item.topic, maxResults).catch(() => {})
   }
 
-  const clearResults = () => {
-    setResults(null)
-    setError(null)
-    setCurrentTopic('')
-  }
-
+  // ── Derived display data ──────────────────────────────────────────────────
   const clusters = results?.clusters || []
-  const papers = results?.papers || []
-  const summary =
-    results?.analysis?.summary ||
-    results?.summary ||
-    ''
+  const papers   = results?.papers   || []
+  const summary  = results?.analysis?.summary || results?.summary || ''
+  const gapText  = results?.analysis?.gap_analysis || ''
+  const insights = results?.analysis?.insights || results?.insights || []
 
-  const gapText =
-    results?.analysis?.gap_analysis ||
-    ''
-
-  const insights =
-    results?.analysis?.insights ||
-    results?.insights ||
-    []
-
+  // ── Render ────────────────────────────────────────────────────────────────
   return (
     <div className="flex-1 overflow-y-auto">
       <div className="max-w-6xl mx-auto px-6 py-8 space-y-8">
@@ -148,7 +72,6 @@ export default function DashboardPage() {
           <h1 className="font-display font-bold text-2xl text-text-primary">
             Research Dashboard
           </h1>
-
           <p className="text-sm text-mist mt-1">
             Analyze any topic to uncover papers, clusters, and gaps
           </p>
@@ -166,13 +89,11 @@ export default function DashboardPage() {
             <label className="stat-label block mb-1.5">
               Research Topic
             </label>
-
             <div className="relative">
               <Search
                 size={14}
                 className="absolute left-3 top-1/2 -translate-y-1/2 text-mist"
               />
-
               <input
                 type="text"
                 value={topic}
@@ -188,7 +109,6 @@ export default function DashboardPage() {
             <label className="stat-label block mb-1.5">
               Max Papers
             </label>
-
             <select
               value={maxResults}
               onChange={e => setMaxResults(Number(e.target.value))}
@@ -196,9 +116,7 @@ export default function DashboardPage() {
               disabled={loading}
             >
               {[3, 5, 10].map(n => (
-                <option key={n} value={n}>
-                  {n}
-                </option>
+                <option key={n} value={n}>{n}</option>
               ))}
             </select>
           </div>
@@ -210,10 +128,7 @@ export default function DashboardPage() {
           >
             {loading ? (
               <>
-                <Loader2
-                  size={14}
-                  className="animate-spin"
-                />
+                <Loader2 size={14} className="animate-spin" />
                 Analyzing...
               </>
             ) : (
@@ -244,11 +159,9 @@ export default function DashboardPage() {
             className="card text-center py-14"
           >
             <div className="w-14 h-14 border-2 border-accent border-t-transparent rounded-full animate-spin mx-auto mb-6" />
-
             <h3 className="font-display text-xl text-text-primary mb-2">
               AI Research Analysis Running...
             </h3>
-
             <p className="text-sm text-mist max-w-lg mx-auto">
               Fetching research papers, generating embeddings,
               clustering topics, detecting gaps, and creating
@@ -258,27 +171,18 @@ export default function DashboardPage() {
         )}
 
         {/* Error */}
-        {error && (
-          <ErrorMessage message={error} />
-        )}
+        {error && <ErrorMessage message={error} />}
 
-        {/* History */}
+        {/* History pills */}
         {!results && !loading && history.length > 0 && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
           >
             <div className="flex items-center gap-2 mb-2">
-              <History
-                size={12}
-                className="text-mist"
-              />
-
-              <p className="stat-label">
-                Recent Topics
-              </p>
+              <History size={12} className="text-mist" />
+              <p className="stat-label">Recent Topics</p>
             </div>
-
             <div className="flex flex-wrap gap-2">
               {history.map((item, i) => (
                 <button
@@ -287,7 +191,6 @@ export default function DashboardPage() {
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-panel border border-border rounded hover:border-accent/40 hover:text-accent transition-all text-xs font-mono text-mist group"
                 >
                   {item.topic}
-
                   <ArrowRight
                     size={10}
                     className="opacity-0 group-hover:opacity-100 transition-opacity"
@@ -315,14 +218,12 @@ export default function DashboardPage() {
             transition={{ delay: 0.1 }}
             className="space-y-6"
           >
-            {/* Topic */}
+            {/* Topic label */}
             <div className="flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-signal animate-pulse" />
-
               <span className="text-xs font-mono text-signal uppercase tracking-widest">
                 Results for:
               </span>
-
               <span className="text-sm font-display font-semibold text-text-primary">
                 {currentTopic}
               </span>
@@ -332,21 +233,15 @@ export default function DashboardPage() {
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               <TrendChart clusters={clusters} />
-
-              <GapList
-                clusters={clusters}
-                gapText={gapText}
-              />
+              <GapList clusters={clusters} gapText={gapText} />
             </div>
 
-            <ResearchSummary
-              summary={summary}
-              papers={papers}
-            />
+            <ResearchSummary summary={summary} papers={papers} />
 
             <InsightCards insights={insights} />
           </motion.div>
         )}
+
       </div>
     </div>
   )

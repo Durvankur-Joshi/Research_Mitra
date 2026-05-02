@@ -75,7 +75,7 @@ export default function ChatPage() {
       </motion.div>
 
       {/* Chat window fills remaining space */}
-      <ChatWindow messages={messages} loading={loading} />
+      <ChatWindow messages={messages} loading={loading} onSuggest={handleSend} />
 
       {/* Input pinned at bottom */}
       <ChatInput onSend={handleSend} loading={loading} />

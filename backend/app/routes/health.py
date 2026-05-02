@@ -21,11 +21,11 @@ async def health_check():
 
     # Check embedding model
     try:
-        from app.services.embedding_service import get_embedding_model
-        get_embedding_model()
-        services["embeddings"] = "ok"
+      from app.services.embedding_service import embed_single
+      embed_single("health check")
+      services["embeddings"] = "ok"
     except Exception as e:
-        services["embeddings"] = f"error: {str(e)[:50]}"
+      services["embeddings"] = f"error: {str(e)[:50]}"
 
     overall = "healthy" if all(v == "ok" for v in services.values()) else "degraded"
 

@@ -12,10 +12,14 @@ async def process_analysis(job_id: str, topic: str):
     try:
         result = await run_topic_analysis(topic, max_results=3)
         await update_job(job_id, result)
-
     except Exception as e:
         logger.error(f"Background analysis failed: {e}")
-
+        # Mark the job as failed so the frontend stops polling
+        client = get_supabase_client()
+        client.table("analysis_jobs").update({
+            "status": "failed",
+            "result": {"error": str(e)}
+        }).eq("id", job_id).execute()
 
 @router.post("/analyze-topic")
 async def analyze_topic(
