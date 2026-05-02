@@ -4,7 +4,13 @@ from sklearn.cluster import KMeans
 from sklearn.preprocessing import normalize
 
 from app.core.config import settings
-from app.core.constants import GAP_PAPER_THRESHOLD, MATURE_PAPER_THRESHOLD, STATUS_GAP, STATUS_GROWING, STATUS_MATURE
+from app.core.constants import (
+    GAP_PAPER_THRESHOLD, 
+    MATURE_PAPER_THRESHOLD, 
+    STATUS_GAP, 
+    STATUS_GROWING, 
+    STATUS_MATURE
+)
 from app.services.embedding_service import embed_texts
 from app.utils.logger import get_logger
 
@@ -51,14 +57,34 @@ def cluster_papers(
     result = []
     for cluster_id, cluster_papers in clusters.items():
         titles = [p.get("title", "Untitled") for p in cluster_papers]
+        paper_count = len(cluster_papers)
+        status = determine_status(paper_count)
+
         result.append({
             "cluster_id": cluster_id,
             "label": _generate_cluster_label(titles),
-            "papers": titles,
-            "paper_count": len(cluster_papers),
-            "status": determine_status(len(cluster_papers)),
-            "contents": [p.get("content", "") for p in cluster_papers],
-            "sources": [p.get("source", "") for p in cluster_papers],
+            # FULL PAPER OBJECTS
+            "papers": [
+                {
+                    "title": p.get("title", "Untitled Paper"),
+                    "source": p.get("source", ""),
+                    "url": p.get("url", ""),
+                    "topic": p.get("topic", ""),
+                }
+                for p in cluster_papers
+            ],
+            "paper_count": paper_count,
+            "status": status,
+            # Optional metadata
+            "contents": [
+                p.get("content", "")
+                for p in cluster_papers
+            ],
+            "sources": [
+                p.get("source", "")
+                for p in cluster_papers
+            ],
+            "gap_reason": _generate_gap_reason(status, paper_count),
         })
 
     result.sort(key=lambda x: x["cluster_id"])
@@ -72,3 +98,26 @@ def _generate_cluster_label(titles: List[str]) -> str:
         return "Unknown Cluster"
     # Use first title as representative label (Gemini will refine this)
     return titles[0][:80] if titles else "Research Cluster"
+
+
+def _generate_gap_reason(status: str, paper_count: int) -> str:
+    """
+    Generate human-readable explanation for cluster status.
+    """
+    if status == STATUS_GAP:
+        return (
+            f"This area appears underexplored with only "
+            f"{paper_count} related papers identified. "
+            f"There may be opportunities for novel research contributions."
+        )
+
+    elif status == STATUS_GROWING:
+        return (
+            f"This topic is gaining research attention with "
+            f"{paper_count} papers. The field shows emerging potential."
+        )
+
+    return (
+        f"This is a mature research area with "
+        f"{paper_count} papers and established literature."
+    )

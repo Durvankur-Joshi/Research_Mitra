@@ -73,3 +73,26 @@ async def delete_papers_by_topic(topic: str) -> None:
         logger.info(f"Deleted papers for topic: {topic}")
     except Exception as e:
         logger.error(f"Delete papers failed: {e}")
+
+
+async def similarity_search_pdf(
+    query_embedding: List[float],
+    top_k: int = 5,
+) -> List[dict]:
+
+    client = get_supabase_client()
+
+    try:
+        response = client.rpc(
+            "match_pdf_chunks",
+            {
+                "query_embedding": query_embedding,
+                "match_count": top_k,
+            },
+        ).execute()
+
+        return response.data or []
+
+    except Exception as e:
+        logger.error(f"PDF similarity search failed: {e}")
+        return []

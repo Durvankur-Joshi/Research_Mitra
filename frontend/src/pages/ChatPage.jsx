@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
+import { useLocation } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import { Trash2, Tag } from 'lucide-react'
 import { useChat } from '../hooks/useChat'
@@ -10,11 +11,20 @@ export default function ChatPage() {
   const { messages, loading, activeTopic, setActiveTopic, sendMessage, clearChat } = useChat()
   const { currentTopic } = useResearch()
   const [customTopic, setCustomTopic] = useState('')
+  const location = useLocation()
 
   const effectiveTopic = activeTopic || currentTopic || null
 
-  const handleSend = (message) => {
-    sendMessage(message, effectiveTopic)
+  useEffect(() => {
+    const autoPrompt = location.state?.autoPrompt
+
+    if (autoPrompt) {
+      sendMessage(autoPrompt, effectiveTopic)
+    }
+  }, [])
+
+  const handleSend = async (message) => {
+    await sendMessage(message, effectiveTopic)
   }
 
   const handleSetTopic = () => {
