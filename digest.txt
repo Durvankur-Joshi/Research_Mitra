@@ -1,5 +1,5 @@
 Directory structure:
-└── research_assistant_backend/
+└── Research Mitra/
     ├── Readme.md
     ├── backend/
     │   ├── README.md
@@ -40,7 +40,8 @@ Directory structure:
     │       │   ├── chat.py
     │       │   ├── health.py
     │       │   ├── research.py
-    │       │   └── upload.py
+    │       │   ├── upload.py
+    │       │   └── writing.py
     │       ├── services/
     │       │   ├── __init__.py
     │       │   ├── analysis_service.py
@@ -80,7 +81,8 @@ Directory structure:
             │   ├── axiosClient.js
             │   ├── chatApi.js
             │   ├── researchApi.js
-            │   └── uploadApi.js
+            │   ├── uploadApi.js
+            │   └── Writingapi.js
             ├── components/
             │   ├── auth/
             │   │   ├── LoginForm.jsx
@@ -130,7 +132,8 @@ Directory structure:
             │   ├── LoginPage.jsx
             │   ├── ResearchDetailsPage.jsx
             │   ├── SignupPage.jsx
-            │   └── UploadPage.jsx
+            │   ├── UploadPage.jsx
+            │   └── WritingPage.jsx
             ├── routes/
             │   └── AppRoutes.jsx
             ├── services/
@@ -415,7 +418,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
-from app.routes import research, chat, upload, auth, health
+from app.routes import research, chat, upload, auth, health, writing
 from app.core.config import settings
 from app.utils.logger import get_logger
 
@@ -449,6 +452,7 @@ app.include_router(auth.router, prefix="/api/auth", tags=["Auth"])
 app.include_router(research.router, prefix="/api", tags=["Research"])
 app.include_router(upload.router, prefix="/api", tags=["Upload"])
 app.include_router(chat.router, prefix="/api", tags=["Chat"])
+app.include_router(writing.router, prefix="/api", tags=["Writing"])
 
 
 @app.get("/")
@@ -467,9 +471,14 @@ FILE: backend/app/agents/__init__.py
 FILE: backend/app/agents/chat_agent.py
 ================================================
 from typing import Optional, Dict, Any
-from app.services.rag_service import retrieve_context
+
+from app.services.vector_service import search_similar
+from app.services.vector_service import search_pdf_chunks
 from app.services.summary_service import call_gemini
-from app.services.chat_service import save_chat_message, extract_source_urls
+from app.services.chat_service import (
+    save_chat_message,
+    extract_source_urls,
+)
 from app.prompts.chat_prompt import build_chat_prompt
 from app.utils.helpers import generate_id
 from app.utils.logger import get_logger
@@ -484,31 +493,73 @@ async def answer_question(
     user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    RAG pipeline:
-    1. Embed question
-    2. Retrieve top-K relevant chunks
-    3. Send context + question to Gemini
-    4. Persist conversation
+    Hybrid RAG pipeline:
+    1. Search research papers
+    2. Search uploaded PDF chunks
+    3. Merge context
+    4. Generate AI response
+    5. Save chat history
     """
+
     session_id = session_id or generate_id()
+
     logger.info(f"[ChatAgent] Question: {message[:80]}")
 
-    # Retrieve context
-    context_chunks = await retrieve_context(message, topic=topic)
+    # -----------------------------
+    # SEARCH RESEARCH PAPER CHUNKS
+    # -----------------------------
+    paper_chunks = await search_similar(
+        query=message,
+        top_k=5,
+        topic=topic,
+    )
 
+    # -----------------------------
+    # SEARCH PDF CHUNKS
+    # -----------------------------
+    pdf_chunks = await search_pdf_chunks(
+        query=message,
+        top_k=5,
+    )
+
+    # -----------------------------
+    # MERGE CONTEXT
+    # -----------------------------
+    context_chunks = paper_chunks + pdf_chunks
+
+    # -----------------------------
+    # NO CONTEXT FOUND
+    # -----------------------------
     if not context_chunks:
         answer = (
-            "I couldn't find relevant research in my knowledge base. "
-            "Try analyzing a topic first or uploading research PDFs."
+            "I couldn't find relevant information in the research papers "
+            "or uploaded PDFs. Try uploading a PDF or analyzing a topic first."
         )
+
         sources = []
+
     else:
-        # Build prompt with context
-        prompt = build_chat_prompt(message, context_chunks)
+        # -----------------------------
+        # BUILD PROMPT
+        # -----------------------------
+        prompt = build_chat_prompt(
+            question=message,
+            context_chunks=context_chunks,
+        )
+
+        # -----------------------------
+        # GENERATE RESPONSE
+        # -----------------------------
         answer = await call_gemini(prompt)
+
+        # -----------------------------
+        # EXTRACT SOURCES
+        # -----------------------------
         sources = extract_source_urls(context_chunks)
 
-    # Persist
+    # -----------------------------
+    # SAVE CHAT HISTORY
+    # -----------------------------
     await save_chat_message(
         user_id=user_id,
         session_id=session_id,
@@ -517,13 +568,15 @@ async def answer_question(
         topic=topic,
     )
 
+    # -----------------------------
+    # RESPONSE
+    # -----------------------------
     return {
         "message": message,
         "response": answer,
         "session_id": session_id,
         "sources": sources,
     }
-
 
 
 ================================================
@@ -1035,6 +1088,28 @@ async def delete_papers_by_topic(topic: str) -> None:
         logger.error(f"Delete papers failed: {e}")
 
 
+async def similarity_search_pdf(
+    query_embedding: List[float],
+    top_k: int = 5,
+) -> List[dict]:
+
+    client = get_supabase_client()
+
+    try:
+        response = client.rpc(
+            "match_pdf_chunks",
+            {
+                "query_embedding": query_embedding,
+                "match_count": top_k,
+            },
+        ).execute()
+
+        return response.data or []
+
+    except Exception as e:
+        logger.error(f"PDF similarity search failed: {e}")
+        return []
+
 
 ================================================
 FILE: backend/app/models/__init__.py
@@ -1445,6 +1520,237 @@ FILE: backend/app/routes/upload.py
 
 
 ================================================
+FILE: backend/app/routes/writing.py
+================================================
+# backend/app/routes/writing.py
+"""
+AI Research Paper Writing Assistant endpoints.
+All routes prefixed with /api/writing
+"""
+
+from fastapi import APIRouter, HTTPException, Depends
+from pydantic import BaseModel, Field
+from typing import Optional, List
+from app.services.summary_service import call_gemini
+from app.core.security import get_optional_user
+from app.utils.logger import get_logger
+
+router = APIRouter()
+logger = get_logger(__name__)
+
+
+# â”€â”€â”€ Request / Response Models â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+class WritingAssistRequest(BaseModel):
+    action: str = Field(..., description="suggest|expand|rephrase|cite|check_format|legal|abstract|outline")
+    section: str = Field(..., description="Which section: abstract|intro|literature|methodology|results|discussion|conclusion")
+    content: str = Field(default="", description="Current text in the section")
+    context: Optional[str] = Field(default="", description="Paper title and topic context")
+    instruction: Optional[str] = Field(default="", description="Custom instruction from user")
+
+
+class CitationRequest(BaseModel):
+    title: str
+    authors: Optional[str] = ""
+    year: Optional[str] = ""
+    journal: Optional[str] = ""
+    url: Optional[str] = ""
+    format: str = Field(default="ieee", description="ieee|apa|mla|chicago")
+
+
+# â”€â”€â”€ Prompt builders â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+SECTION_GUIDANCE = {
+    "abstract": "This is the abstract (150â€“250 words). It must state: purpose, methods, results, and conclusion.",
+    "intro": "This is the introduction. It should establish context, problem statement, and objectives.",
+    "literature": "This is the literature review. It should critically analyze prior work and identify gaps.",
+    "methodology": "This is the methodology. It must be reproducible: describe data, tools, and experimental design.",
+    "results": "This is the results section. Report findings objectively without interpretation.",
+    "discussion": "This is the discussion. Interpret results, compare with literature, state limitations.",
+    "conclusion": "This is the conclusion. Summarize contributions, implications, and future directions.",
+}
+
+IEEE_POLICIES = """
+IEEE Research Paper Policies & Requirements:
+1. Originality: Content must be original. Plagiarism including self-plagiarism is prohibited.
+2. Author Responsibilities: All listed authors must have made substantial intellectual contributions.
+3. Data Integrity: Falsification or fabrication of data is research misconduct.
+4. Conflict of Interest: Any financial or personal conflicts must be disclosed.
+5. Copyright: Authors retain copyright but grant IEEE publication rights.
+6. Format: IEEE two-column format, 10pt Times New Roman, max 8 pages for conferences.
+7. Citations: IEEE numeric style [1], [2], ... in order of appearance.
+8. Figures: High resolution (â‰¥300 DPI), properly labeled with captions below.
+9. Equations: Numbered in parentheses on the right margin.
+10. Ethical Approval: Human/animal studies must state ethics committee approval.
+"""
+
+
+def build_assist_prompt(req: WritingAssistRequest) -> str:
+    section_hint = SECTION_GUIDANCE.get(req.section, "")
+    context_line = f"Paper context: {req.context}" if req.context else ""
+    content_line = f"\nCurrent text:\n---\n{req.content}\n---" if req.content else ""
+
+    if req.action == "suggest":
+        return f"""You are an expert academic writing assistant helping write a research paper.
+{context_line}
+{section_hint}
+
+The researcher needs suggestions for the {req.section} section.
+{content_line}
+
+Provide 3â€“4 specific, actionable writing suggestions to improve this section.
+Be concrete, not generic. Format as a numbered list.
+If no content is provided, give a structured template with guiding questions."""
+
+    elif req.action == "expand":
+        return f"""You are an expert academic writing assistant.
+{context_line}
+{section_hint}
+
+Expand and improve the following text for the {req.section} section of a research paper.
+Maintain academic tone, add necessary detail, improve clarity and coherence.
+{content_line}
+
+Return only the improved text, no commentary."""
+
+    elif req.action == "rephrase":
+        return f"""You are an expert academic writing assistant.
+Rephrase the following text to be clearer, more academic, and more precise.
+Avoid passive voice where possible. Keep the same meaning.
+{content_line}
+
+Return only the rephrased text."""
+
+    elif req.action == "check_format":
+        return f"""You are an IEEE research paper formatting expert.
+
+{IEEE_POLICIES}
+
+Review this {req.section} section for IEEE compliance:
+{content_line}
+
+List:
+1. Formatting issues (if any)
+2. Content issues (if any)
+3. Specific improvements needed
+Be specific and actionable."""
+
+    elif req.action == "legal":
+        return f"""You are a research ethics and academic integrity advisor.
+
+Review this text for:
+1. Potential plagiarism indicators (overly generic phrases, missing citations)
+2. Ethical concerns (data fabrication language, unsupported claims)
+3. Copyright issues (unreferenced direct quotes or figures)
+4. Conflict of interest signals
+5. IEEE/ACM policy compliance
+
+{content_line}
+
+Provide specific findings and recommendations. If the text looks clean, say so."""
+
+    elif req.action == "abstract":
+        return f"""You are an expert academic writing assistant.
+{context_line}
+
+Write a complete IEEE-format abstract (150â€“250 words) for a research paper.
+It must include: Background/Problem, Objective, Methods, Key Results, Conclusion/Impact.
+Base it on this content from the paper:
+{content_line}
+
+Return only the abstract text."""
+
+    elif req.action == "outline":
+        instruction = req.instruction or "general research paper"
+        return f"""You are an expert academic writing assistant.
+Generate a detailed IEEE research paper outline for: {instruction}
+{context_line}
+
+Include for each section:
+- Section name
+- 3â€“5 bullet points of what to cover
+- Estimated word count
+
+Follow IEEE structure: Abstract, Introduction, Related Work, Methodology, Results, Discussion, Conclusion, References."""
+
+    elif req.action == "cite":
+        return f"""You are a citation formatting expert.
+{req.instruction}
+Return ONLY the formatted citation, no commentary."""
+
+    else:
+        instruction = req.instruction or f"Help with the {req.section} section."
+        return f"""You are an expert academic writing assistant.
+{context_line}
+{section_hint}
+{content_line}
+
+Task: {instruction}
+
+Respond with helpful, specific academic writing assistance."""
+
+
+# â”€â”€â”€ Routes â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+@router.post("/writing/assist")
+async def writing_assist(
+    body: WritingAssistRequest,
+    user=Depends(get_optional_user),
+):
+    """Main AI writing assistance endpoint."""
+    logger.info(f"Writing assist: action={body.action} section={body.section}")
+    try:
+        prompt = build_assist_prompt(body)
+        result = await call_gemini(prompt)
+        return {"result": result, "action": body.action, "section": body.section}
+    except Exception as e:
+        logger.error(f"Writing assist error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/writing/citation")
+async def generate_citation(body: CitationRequest):
+    """Generate a formatted citation in the requested style."""
+    fmt = body.format.lower()
+    if fmt == "ieee":
+        instruction = (
+            f"Format this as an IEEE citation:\n"
+            f"Authors: {body.authors}\nTitle: {body.title}\n"
+            f"Journal/Conference: {body.journal}\nYear: {body.year}\nURL: {body.url}\n"
+            f"IEEE format example: [1] A. Author, \"Paper Title,\" Journal Name, vol. X, no. Y, pp. Z-Z, Year."
+        )
+    elif fmt == "apa":
+        instruction = (
+            f"Format this as an APA citation:\n"
+            f"Authors: {body.authors}, Title: {body.title}, "
+            f"Journal: {body.journal}, Year: {body.year}, URL: {body.url}"
+        )
+    else:
+        instruction = (
+            f"Format this as a {fmt.upper()} citation:\n"
+            f"Authors: {body.authors}, Title: {body.title}, "
+            f"Journal: {body.journal}, Year: {body.year}"
+        )
+
+    try:
+        result = await call_gemini(
+            f"You are a citation expert. {instruction}\nReturn ONLY the formatted citation."
+        )
+        return {"citation": result, "format": fmt}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/writing/policies")
+async def get_policies():
+    """Return IEEE writing policies."""
+    return {
+        "ieee": IEEE_POLICIES,
+        "sections": SECTION_GUIDANCE,
+    }
+
+
+================================================
 FILE: backend/app/services/__init__.py
 ================================================
 [Empty file]
@@ -1604,7 +1910,13 @@ from sklearn.cluster import KMeans
 from sklearn.preprocessing import normalize
 
 from app.core.config import settings
-from app.core.constants import GAP_PAPER_THRESHOLD, MATURE_PAPER_THRESHOLD, STATUS_GAP, STATUS_GROWING, STATUS_MATURE
+from app.core.constants import (
+    GAP_PAPER_THRESHOLD, 
+    MATURE_PAPER_THRESHOLD, 
+    STATUS_GAP, 
+    STATUS_GROWING, 
+    STATUS_MATURE
+)
 from app.services.embedding_service import embed_texts
 from app.utils.logger import get_logger
 
@@ -1651,14 +1963,34 @@ def cluster_papers(
     result = []
     for cluster_id, cluster_papers in clusters.items():
         titles = [p.get("title", "Untitled") for p in cluster_papers]
+        paper_count = len(cluster_papers)
+        status = determine_status(paper_count)
+
         result.append({
             "cluster_id": cluster_id,
             "label": _generate_cluster_label(titles),
-            "papers": titles,
-            "paper_count": len(cluster_papers),
-            "status": determine_status(len(cluster_papers)),
-            "contents": [p.get("content", "") for p in cluster_papers],
-            "sources": [p.get("source", "") for p in cluster_papers],
+            # FULL PAPER OBJECTS
+            "papers": [
+                {
+                    "title": p.get("title", "Untitled Paper"),
+                    "source": p.get("source", ""),
+                    "url": p.get("url", ""),
+                    "topic": p.get("topic", ""),
+                }
+                for p in cluster_papers
+            ],
+            "paper_count": paper_count,
+            "status": status,
+            # Optional metadata
+            "contents": [
+                p.get("content", "")
+                for p in cluster_papers
+            ],
+            "sources": [
+                p.get("source", "")
+                for p in cluster_papers
+            ],
+            "gap_reason": _generate_gap_reason(status, paper_count),
         })
 
     result.sort(key=lambda x: x["cluster_id"])
@@ -1673,6 +2005,28 @@ def _generate_cluster_label(titles: List[str]) -> str:
     # Use first title as representative label (Gemini will refine this)
     return titles[0][:80] if titles else "Research Cluster"
 
+
+def _generate_gap_reason(status: str, paper_count: int) -> str:
+    """
+    Generate human-readable explanation for cluster status.
+    """
+    if status == STATUS_GAP:
+        return (
+            f"This area appears underexplored with only "
+            f"{paper_count} related papers identified. "
+            f"There may be opportunities for novel research contributions."
+        )
+
+    elif status == STATUS_GROWING:
+        return (
+            f"This topic is gaining research attention with "
+            f"{paper_count} papers. The field shows emerging potential."
+        )
+
+    return (
+        f"This is a mature research area with "
+        f"{paper_count} papers and established literature."
+    )
 
 
 ================================================
@@ -1988,23 +2342,42 @@ async def save_upload(file_bytes: bytes, filename: str, upload_dir: str) -> str:
 ================================================
 FILE: backend/app/services/pdf_vector_service.py
 ================================================
+from typing import List
 from app.services.embedding_service import embed_texts
-from app.db.pdf_vector_store import insert_pdf_chunks
+from app.db.supabase import get_supabase_client
+from app.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 
-async def store_pdf_chunks(chunks, pdf_id):
+async def store_pdf_chunks(
+    chunks: List[str],
+    title: str,
+    source: str,
+    topic: str,
+    user_id: str = None,
+):
+    client = get_supabase_client()
+
     embeddings = embed_texts(chunks)
 
     records = []
 
     for chunk, embedding in zip(chunks, embeddings):
         records.append({
-            "pdf_id": pdf_id,
-            "chunk_text": chunk,
-            "embedding": embedding
+            "title": title,
+            "content": chunk,
+            "source": source,
+            "topic": topic,
+            "user_id": user_id,
+            "embedding": embedding,
         })
 
-    return await insert_pdf_chunks(records)
+    response = client.table("pdf_chunks").insert(records).execute()
+
+    logger.info(f"Inserted {len(records)} PDF chunks")
+
+    return len(records)
 
 
 ================================================
@@ -2203,6 +2576,7 @@ from app.db.vector_store import upsert_paper_vectors, similarity_search, fetch_p
 from app.services.embedding_service import embed_texts, embed_single
 from app.utils.helpers import generate_id, current_timestamp
 from app.utils.logger import get_logger
+from app.db.vector_store import similarity_search_pdf
 
 logger = get_logger(__name__)
 
@@ -2211,6 +2585,7 @@ async def store_chunks(
     title: str,
     source: str,
     topic: str,
+    url: str = None,
 ) -> int:
     if not chunks:
         return 0
@@ -2225,6 +2600,7 @@ async def store_chunks(
             "content": chunk,
             "source": source,
             "topic": topic,
+            "url": url,
             "embedding": embedding,
         })
     return await upsert_paper_vectors(records)
@@ -2245,6 +2621,17 @@ async def get_papers_for_topic(topic: str) -> List[dict]:
     """Fetch all stored papers for a given topic."""
     return await fetch_papers_by_topic(topic)
 
+
+async def search_pdf_chunks(
+    query: str,
+    top_k: int = 5,
+):
+    query_embedding = embed_single(query)
+
+    return await similarity_search_pdf(
+        query_embedding,
+        top_k=top_k,
+    )
 
 
 ================================================
@@ -2492,35 +2879,47 @@ FILE: frontend/package.json
     "preview": "vite preview"
   },
   "dependencies": {
+    "@supabase/supabase-js": "2.42.0",
+    "@tiptap/extension-character-count": "^3.22.5",
+    "@tiptap/extension-color": "^3.22.5",
+    "@tiptap/extension-highlight": "^3.22.5",
+    "@tiptap/extension-placeholder": "^3.22.5",
+    "@tiptap/extension-text-align": "^3.22.5",
+    "@tiptap/extension-text-style": "^3.22.5",
+    "@tiptap/extension-typography": "^3.22.5",
+    "@tiptap/extension-underline": "^3.22.5",
+    "@tiptap/pm": "^3.22.5",
+    "@tiptap/react": "^3.22.5",
+    "@tiptap/starter-kit": "^3.22.5",
+    "axios": "1.6.7",
+    "clsx": "2.1.0",
+    "framer-motion": "11.0.8",
+    "lucide-react": "0.344.0",
     "react": "18.2.0",
     "react-dom": "18.2.0",
-    "react-router-dom": "6.22.0",
-    "axios": "1.6.7",
-    "zustand": "4.5.2",
-    "recharts": "2.12.2",
+    "react-dropzone": "14.2.3",
     "react-force-graph-2d": "1.25.5",
     "react-markdown": "9.0.1",
-    "framer-motion": "11.0.8",
-    "@supabase/supabase-js": "2.42.0",
-    "react-dropzone": "14.2.3",
-    "lucide-react": "0.344.0",
-    "clsx": "2.1.0",
-    "remark-gfm": "4.0.0"
+    "react-router-dom": "6.22.0",
+    "recharts": "2.12.2",
+    "remark-gfm": "4.0.0",
+    "zustand": "4.5.2"
   },
   "devDependencies": {
     "@types/react": "18.2.56",
     "@types/react-dom": "18.2.19",
     "@vitejs/plugin-react": "4.2.1",
     "autoprefixer": "10.4.18",
-    "postcss": "8.4.35",
-    "tailwindcss": "3.4.1",
     "eslint": "8.56.0",
     "eslint-plugin-react": "7.33.2",
     "eslint-plugin-react-hooks": "4.6.0",
     "eslint-plugin-react-refresh": "0.4.5",
+    "postcss": "8.4.35",
+    "tailwindcss": "3.4.1",
     "vite": "5.1.4"
   }
 }
+
 
 
 ================================================
@@ -2979,7 +3378,7 @@ const BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
 
 const axiosClient = axios.create({
   baseURL: BASE_URL,
-  timeout: 60000,
+  timeout: 120000,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -3067,6 +3466,64 @@ export const uploadApi = {
     })
   },
 }
+
+
+================================================
+FILE: frontend/src/api/Writingapi.js
+================================================
+import axiosClient from './axiosClient'
+
+/**
+ * writingApi â€” HTTP client for the AI Paper Writing Platform.
+ * Backend route: POST /api/writing/copilot
+ */
+
+/**
+ * Call the AI copilot for a specific writing action.
+ *
+ * @param {Object} payload
+ * @param {string} payload.section       - Section id (e.g. 'abstract', 'intro')
+ * @param {string} payload.content       - Current editor HTML/text for the section
+ * @param {string} payload.action        - One of: suggest | expand | rephrase | check_format | legal | abstract | outline | custom
+ * @param {string} [payload.instruction] - Custom instruction (used when action === 'custom')
+ * @param {string} [payload.topic]       - Research topic for context
+ * @returns {Promise<{ result: string, action: string }>}
+ */
+export async function callCopilot({ section, content, action, instruction = '', topic = '' }) {
+  const { data } = await axiosClient.post('/writing/copilot', {
+    section,
+    content,
+    action,
+    instruction,
+    topic,
+  })
+  return data
+}
+
+/**
+ * Auto-save the current paper draft to the backend (optional persistence layer).
+ *
+ * @param {Object} payload
+ * @param {Object} payload.sections  - { sectionId: htmlString, ... }
+ * @param {string} payload.topic     - Research topic title
+ * @returns {Promise<{ saved: boolean, updated_at: string }>}
+ */
+export async function saveDraft({ sections, topic }) {
+  const { data } = await axiosClient.post('/writing/save', { sections, topic })
+  return data
+}
+
+/**
+ * Load the most recent draft for the authenticated user (if backend supports it).
+ *
+ * @returns {Promise<{ sections: Object, topic: string, updated_at: string } | null>}
+ */
+export async function loadDraft() {
+  const { data } = await axiosClient.get('/writing/draft')
+  return data
+}
+
+export const writingApi = { callCopilot, saveDraft, loadDraft }
 
 
 ================================================
@@ -3644,21 +4101,43 @@ export default function ProtectedRoute({ children }) {
 FILE: frontend/src/components/dashboard/GapList.jsx
 ================================================
 import { motion, AnimatePresence } from 'framer-motion'
-import { AlertCircle, TrendingUp, CheckCircle2, ExternalLink } from 'lucide-react'
+import {
+  AlertCircle,
+  TrendingUp,
+  CheckCircle2,
+  ExternalLink,
+} from 'lucide-react'
 
 const statusConfig = {
-  Gap: { icon: AlertCircle, color: 'ember', label: 'Research Gap' },
-  Growing: { icon: TrendingUp, color: 'signal', label: 'Emerging Area' },
-  Mature: { icon: CheckCircle2, color: 'accent', label: 'Established' },
+  Gap: {
+    icon: AlertCircle,
+    color: 'ember',
+    label: 'Research Gap',
+  },
+  Growing: {
+    icon: TrendingUp,
+    color: 'signal',
+    label: 'Emerging Area',
+  },
+  Mature: {
+    icon: CheckCircle2,
+    color: 'accent',
+    label: 'Established',
+  },
 }
 
-export default function GapList({ clusters = [], gapText = '' }) {
+export default function GapList({ clusters = [], gapText = '', onResearchGap }) {
   const items = clusters.map((c, i) => ({
     id: i,
     label: c.label || `Cluster ${i + 1}`,
     status: c.status || 'Mature',
-    papers: c.papers?.length || 0,
+
+    // papers array from backend
+    papers: c.papers || [],
+
+    // optional fields from backend
     keywords: c.keywords || [],
+    gap_reason: c.gap_reason || '',
   }))
 
   return (
@@ -3668,53 +4147,169 @@ export default function GapList({ clusters = [], gapText = '' }) {
       transition={{ delay: 0.2 }}
       className="card"
     >
+      {/* Header */}
       <div className="flex items-center justify-between mb-4">
         <div>
-          <h3 className="font-display font-600 text-text-primary text-sm">Research Landscape</h3>
-          <p className="text-xs text-mist mt-0.5">Gaps, growth areas, and mature clusters</p>
+          <h3 className="font-display font-semibold text-text-primary text-sm">
+            Research Landscape
+          </h3>
+
+          <p className="text-xs text-mist mt-0.5">
+            Gaps, growth areas, and mature clusters
+          </p>
         </div>
       </div>
 
-      <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+      {/* Cluster List */}
+      <div className="space-y-3 max-h-[500px] overflow-y-auto pr-1">
         <AnimatePresence>
-          {items.map(({ id, label, status, papers, keywords }) => {
-            const cfg = statusConfig[status] || statusConfig.Mature
-            const Icon = cfg.icon
-            return (
-              <motion.div
-                key={id}
-                initial={{ opacity: 0, x: -10 }}
-                animate={{ opacity: 1, x: 0 }}
-                transition={{ delay: id * 0.05 }}
-                className="flex items-start gap-3 p-3 bg-surface rounded border border-border hover:border-border/80 transition-colors"
-              >
-                <Icon size={14} className={`text-${cfg.color} shrink-0 mt-0.5`} />
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <p className="text-sm text-text-primary font-display font-600 truncate">{label}</p>
-                    <span className={`tag tag-${status.toLowerCase() === 'gap' ? 'gap' : status.toLowerCase() === 'growing' ? 'growing' : 'mature'} shrink-0`}>
-                      {cfg.label}
-                    </span>
-                  </div>
-                  <p className="text-xs text-mist mt-0.5">{papers} papers indexed</p>
-                  {keywords.length > 0 && (
-                    <div className="flex flex-wrap gap-1 mt-1.5">
-                      {keywords.slice(0, 3).map((kw, ki) => (
-                        <span key={ki} className="px-1.5 py-0.5 bg-border/50 rounded text-xs font-mono text-mist">{kw}</span>
-                      ))}
+          {items.map(
+            ({
+              id,
+              label,
+              status,
+              papers,
+              keywords,
+              gap_reason,
+            }) => {
+              const cfg = statusConfig[status] || statusConfig.Mature
+              const Icon = cfg.icon
+
+              return (
+                <motion.div
+                  key={id}
+                  initial={{ opacity: 0, x: -10 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  transition={{ delay: id * 0.05 }}
+                  className="p-4 bg-surface rounded border border-border hover:border-border/80 transition-colors"
+                >
+                  {/* Top */}
+                  <div className="flex items-start gap-3">
+                    <Icon
+                      size={15}
+                      className={`text-${cfg.color} shrink-0 mt-0.5`}
+                    />
+
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <p className="text-sm text-text-primary font-display font-semibold truncate">
+                          {label}
+                        </p>
+
+                        <span
+                          className={`tag ${status.toLowerCase() === 'gap'
+                            ? 'tag-gap'
+                            : status.toLowerCase() === 'growing'
+                              ? 'tag-growing'
+                              : 'tag-mature'
+                            } shrink-0`}
+                        >
+                          {cfg.label}
+                        </span>
+                      </div>
+
+                      <p className="text-xs text-mist mt-0.5">
+                        {papers.length} papers indexed
+                      </p>
+
+                      {/* Keywords */}
+                      {keywords.length > 0 && (
+                        <div className="flex flex-wrap gap-1 mt-2">
+                          {keywords.slice(0, 4).map((kw, ki) => (
+                            <span
+                              key={ki}
+                              className="px-1.5 py-0.5 bg-border/50 rounded text-xs font-mono text-mist"
+                            >
+                              {kw}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Gap Reason */}
+                      {gap_reason && (
+                        <div className="mt-3 p-2 rounded bg-panel border border-border">
+                          <p className="text-[11px] font-mono uppercase tracking-widest text-ember mb-1">
+                            Gap Insight
+                          </p>
+
+                          <p className="text-xs text-mist leading-relaxed">
+                            {gap_reason}
+                          </p>
+                        </div>
+                      )}
+
+                      {/* Papers */}
+                      {papers.length > 0 && (
+                        <div className="mt-3 space-y-2">
+                          <p className="text-[11px] font-mono uppercase tracking-widest text-accent">
+                            Supporting Papers
+                          </p>
+
+                          {papers.slice(0, 3).map((paper, pi) => (
+                            <div
+                              key={pi}
+                              className="border border-border rounded p-2 bg-panel/60"
+                            >
+                              <p className="text-xs text-text-primary leading-relaxed">
+                                {paper.title || 'Untitled Paper'}
+                              </p>
+
+                              {/* Source */}
+                              {paper.source && (
+                                <p className="text-[11px] text-mist mt-1">
+                                  <a
+                                    href={paper.source}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="hover:text-accent transition-colors"
+                                  >
+                                    {paper.source}
+                                  </a>
+                                </p>
+                              )}
+
+                              {/* URL */}
+                              {paper.url && (
+                                <a
+                                  href={paper.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[11px] text-accent hover:underline mt-1"
+                                >
+                                  View Paper
+                                  <ExternalLink size={10} />
+                                </a>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
-              </motion.div>
-            )
-          })}
+                    <button
+                      onClick={() => onResearchGap(label, keywords)}
+                      className="btn-primary text-xs mt-2"
+                    >
+                      Explore with AI
+                    </button>
+                  </div>
+                </motion.div>
+              )
+            }
+          )}
         </AnimatePresence>
       </div>
 
+      {/* Overall Gap Summary */}
       {gapText && (
         <div className="mt-4 p-3 bg-ember/5 border border-ember/20 rounded">
-          <p className="text-xs font-mono text-ember uppercase tracking-widest mb-1.5">AI Gap Analysis</p>
-          <p className="text-xs text-mist leading-relaxed line-clamp-4">{gapText}</p>
+          <p className="text-xs font-mono text-ember uppercase tracking-widest mb-1.5">
+            AI Gap Analysis
+          </p>
+
+          <p className="text-xs text-mist leading-relaxed">
+            {gapText}
+          </p>
         </div>
       )}
     </motion.div>
@@ -4376,23 +4971,41 @@ FILE: frontend/src/components/layout/Sidebar.jsx
 import { NavLink, useLocation } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import {
-  LayoutDashboard, MessageSquare, Upload, Network,
-  LogOut, User, Cpu, ChevronRight,
+  LayoutDashboard,
+  MessageSquare,
+  Upload,
+  Network,
+  LogOut,
+  User,
+  Cpu,
+  ChevronRight,
+  FileEdit,
+  Sparkles,
 } from 'lucide-react'
 import { useAuth } from '../../hooks/useAuth'
 import { useResearch } from '../../hooks/useResearch'
 
 const NAV_ITEMS = [
-  { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard, desc: 'Overview & Insights' },
-  { path: '/chat', label: 'AI Chat', icon: MessageSquare, desc: 'Ask questions' },
-  { path: '/upload', label: 'PDF Upload', icon: Upload, desc: 'Index your PDFs' },
-  { path: '/graph', label: 'Knowledge Graph', icon: Network, desc: 'Visual map' },
+  { path: '/dashboard', label: 'Dashboard',      icon: LayoutDashboard, desc: 'Overview & Insights' },
+  { path: '/chat',      label: 'AI Chat',         icon: MessageSquare,   desc: 'Ask questions' },
+  { path: '/upload',    label: 'PDF Upload',      icon: Upload,          desc: 'Index your PDFs' },
+  { path: '/graph',     label: 'Knowledge Graph', icon: Network,         desc: 'Visual map' },
 ]
+
+const WRITING_ITEM = {
+  path: '/writing',
+  label: 'Paper Writer',
+  icon: FileEdit,
+  desc: 'AI-powered authoring',
+  badge: 'NEW',
+}
 
 export default function Sidebar() {
   const { user, logout } = useAuth()
   const { currentTopic, loading } = useResearch()
   const location = useLocation()
+
+  const isWritingActive = location.pathname === '/writing'
 
   return (
     <aside className="w-60 min-h-screen bg-surface border-r border-border flex flex-col relative overflow-hidden">
@@ -4407,7 +5020,7 @@ export default function Sidebar() {
           </div>
           <div>
             <p className="font-display font-700 text-sm text-text-primary leading-none">AI Research</p>
-            <p className="font-mono text-xs text-mist leading-tight mt-0.5">Workspace v1.0</p>
+            <p className="font-mono text-xs text-mist leading-tight mt-0.5">Workspace v2.0</p>
           </div>
         </div>
 
@@ -4433,7 +5046,7 @@ export default function Sidebar() {
         </motion.div>
       )}
 
-      {/* Nav */}
+      {/* Main Nav */}
       <nav className="relative flex-1 px-3 py-4 space-y-1">
         {NAV_ITEMS.map(({ path, label, icon: Icon, desc }) => (
           <NavLink
@@ -4465,6 +5078,75 @@ export default function Sidebar() {
             )}
           </NavLink>
         ))}
+
+        {/* Divider before Writing */}
+        <div className="pt-2 pb-1 px-1">
+          <div className="border-t border-border" />
+          <p className="text-[10px] font-mono text-mist/50 uppercase tracking-widest mt-2 px-2">
+            Authoring
+          </p>
+        </div>
+
+        {/* Writing / Paper Writer nav item */}
+        <NavLink
+          to={WRITING_ITEM.path}
+          className={({ isActive }) =>
+            `group flex items-center gap-3 px-3 py-2.5 rounded transition-all duration-200 relative overflow-hidden
+             ${isActive
+               ? 'bg-gold/10 border border-gold/25 text-gold'
+               : 'text-mist hover:text-text-primary hover:bg-panel border border-transparent'
+             }`
+          }
+        >
+          {({ isActive }) => (
+            <>
+              {isActive && (
+                <motion.div
+                  layoutId="sidebar-indicator"
+                  className="absolute left-0 top-0 bottom-0 w-0.5 bg-gold"
+                />
+              )}
+
+              {/* Subtle shimmer glow behind icon when active */}
+              {isActive && (
+                <div className="absolute inset-0 pointer-events-none">
+                  <div className="absolute left-0 top-0 bottom-0 w-20 bg-gradient-to-r from-gold/5 to-transparent" />
+                </div>
+              )}
+
+              <div className="relative">
+                <WRITING_ITEM.icon
+                  size={16}
+                  className={isActive ? 'text-gold' : 'text-mist group-hover:text-text-primary'}
+                />
+                {!isActive && (
+                  <Sparkles
+                    size={7}
+                    className="absolute -top-1 -right-1 text-gold opacity-70"
+                  />
+                )}
+              </div>
+
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-2">
+                  <p className="text-sm font-display font-600 leading-none">{WRITING_ITEM.label}</p>
+                  <span
+                    className={`text-[9px] font-mono px-1.5 py-0.5 rounded-full border leading-none
+                      ${isActive
+                        ? 'bg-gold/15 border-gold/30 text-gold'
+                        : 'bg-gold/10 border-gold/20 text-gold/80'
+                      }`}
+                  >
+                    {WRITING_ITEM.badge}
+                  </span>
+                </div>
+                <p className="text-xs text-mist leading-tight mt-0.5">{WRITING_ITEM.desc}</p>
+              </div>
+
+              {isActive && <ChevronRight size={12} className="text-gold shrink-0" />}
+            </>
+          )}
+        </NavLink>
       </nav>
 
       {/* User */}
@@ -5026,7 +5708,8 @@ export function useUpload() {
 ================================================
 FILE: frontend/src/pages/ChatPage.jsx
 ================================================
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
+import { useLocation } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import { Trash2, Tag } from 'lucide-react'
 import { useChat } from '../hooks/useChat'
@@ -5038,11 +5721,20 @@ export default function ChatPage() {
   const { messages, loading, activeTopic, setActiveTopic, sendMessage, clearChat } = useChat()
   const { currentTopic } = useResearch()
   const [customTopic, setCustomTopic] = useState('')
+  const location = useLocation()
 
   const effectiveTopic = activeTopic || currentTopic || null
 
-  const handleSend = (message) => {
-    sendMessage(message, effectiveTopic)
+  useEffect(() => {
+    const autoPrompt = location.state?.autoPrompt
+
+    if (autoPrompt) {
+      sendMessage(autoPrompt, effectiveTopic)
+    }
+  }, [])
+
+  const handleSend = async (message) => {
+    await sendMessage(message, effectiveTopic)
   }
 
   const handleSetTopic = () => {
@@ -5115,14 +5807,24 @@ export default function ChatPage() {
 ================================================
 FILE: frontend/src/pages/DashboardPage.jsx
 ================================================
-import { useState } from 'react'
-import { motion } from 'framer-motion'
+import { useState, useCallback } from 'react'
+import { motion, AnimatePresence } from 'framer-motion'
 import {
   Search,
   Loader2,
   RefreshCw,
   History,
-  ArrowRight
+  ArrowRight,
+  Sparkles,
+  TrendingUp,
+  PieChart,
+  FileText,
+  MessageSquare,
+  X,
+  ChevronRight,
+  Send,
+  Cpu,
+  User,
 } from 'lucide-react'
 
 import StatsCards from '../components/dashboard/StatsCards'
@@ -5135,9 +5837,186 @@ import ErrorMessage from '../components/common/ErrorMessage'
 import EmptyState from '../components/common/Emptystate'
 
 import { useResearch } from '../hooks/useResearch'
+import { useChat } from '../hooks/useChat'
 
+// â”€â”€â”€ Inline mini-chat panel â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// Renders as a fixed right drawer â€” no page navigation needed.
+function MiniChatPanel({ onClose, initialPrompt }) {
+  const { messages, loading, sendMessage } = useChat()
+  const [input, setInput] = useState('')
+
+  // Send the initialPrompt exactly once when the panel first opens
+  const [didSendInitial, setDidSendInitial] = useState(false)
+  if (initialPrompt && !didSendInitial && !loading) {
+    setDidSendInitial(true)
+    sendMessage(initialPrompt)
+  }
+
+  const handleSend = useCallback(() => {
+    const trimmed = input.trim()
+    if (!trimmed || loading) return
+    sendMessage(trimmed)
+    setInput('')
+  }, [input, loading, sendMessage])
+
+  const handleKey = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      handleSend()
+    }
+  }
+
+  return (
+    <motion.div
+      key="chat-panel"
+      initial={{ x: '100%', opacity: 0 }}
+      animate={{ x: 0, opacity: 1 }}
+      exit={{ x: '100%', opacity: 0 }}
+      transition={{ type: 'spring', stiffness: 300, damping: 30 }}
+      className="fixed right-0 top-0 bottom-0 z-40 w-[380px] flex flex-col bg-panel border-l border-border"
+      style={{ boxShadow: '-8px 0 40px rgba(0,0,0,0.45)' }}
+    >
+      {/* Panel header */}
+      <div className="flex items-center justify-between px-4 py-3 border-b border-border shrink-0">
+        <div className="flex items-center gap-2.5">
+          <div className="w-7 h-7 rounded-lg bg-accent/10 border border-accent/30 flex items-center justify-center">
+            <MessageSquare size={14} className="text-accent" />
+          </div>
+          <div>
+            <p className="text-sm font-display font-semibold text-text-primary leading-none">
+              AI Research Chat
+            </p>
+            <p className="text-[10px] font-mono text-mist mt-0.5 uppercase tracking-wider">
+              Powered by Gemini
+            </p>
+          </div>
+        </div>
+        <button
+          onClick={onClose}
+          className="w-7 h-7 flex items-center justify-center rounded text-mist hover:text-text-primary hover:bg-surface transition-all"
+          aria-label="Close chat panel"
+        >
+          <X size={15} />
+        </button>
+      </div>
+
+      {/* Message list */}
+      <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
+        {messages.length === 0 && !loading && (
+          <div className="flex flex-col items-center justify-center h-full gap-3 text-center">
+            <div className="w-10 h-10 rounded-xl bg-panel border border-border flex items-center justify-center opacity-50">
+              <MessageSquare size={18} className="text-mist" />
+            </div>
+            <p className="text-xs text-mist max-w-[220px]">
+              Ask anything about your current research topic, gaps, or papers
+            </p>
+            {[
+              'Summarize the key findings',
+              'What are the main research gaps?',
+              'Which papers should I read first?',
+            ].map((q, i) => (
+              <button
+                key={i}
+                onClick={() => sendMessage(q)}
+                className="w-full text-left px-3 py-2 bg-surface border border-border rounded text-xs text-mist hover:border-accent/30 hover:text-accent transition-all"
+              >
+                "{q}"
+              </button>
+            ))}
+          </div>
+        )}
+
+        {messages.map((msg, i) => {
+          const isUser = msg.role === 'user'
+          return (
+            <motion.div
+              key={i}
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              className={`flex gap-2 ${isUser ? 'flex-row-reverse' : ''}`}
+            >
+              <div
+                className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 border
+                  ${isUser
+                    ? 'bg-accent/10 border-accent/30'
+                    : 'bg-gold/10 border-gold/30'
+                  }`}
+              >
+                {isUser
+                  ? <User size={11} className="text-accent" />
+                  : <Cpu size={11} className="text-gold" />
+                }
+              </div>
+              <div
+                className={`flex-1 rounded-lg px-3 py-2 text-xs leading-relaxed
+                  ${isUser
+                    ? 'bg-accent/10 border border-accent/20 text-text-primary'
+                    : 'bg-surface border border-border text-text-primary'
+                  }`}
+              >
+                {msg.content}
+              </div>
+            </motion.div>
+          )
+        })}
+
+        {loading && (
+          <div className="flex gap-2">
+            <div className="w-6 h-6 rounded-full bg-gold/10 border border-gold/30 flex items-center justify-center shrink-0">
+              <Cpu size={11} className="text-gold" />
+            </div>
+            <div className="px-3 py-2 bg-surface border border-border rounded-lg">
+              <div className="flex gap-1">
+                {[0, 1, 2].map(i => (
+                  <motion.div
+                    key={i}
+                    className="w-1.5 h-1.5 rounded-full bg-accent/50"
+                    animate={{ opacity: [0.3, 1, 0.3] }}
+                    transition={{ duration: 1.2, repeat: Infinity, delay: i * 0.2 }}
+                  />
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Input bar */}
+      <div className="px-4 py-3 border-t border-border shrink-0 bg-surface/50">
+        <div className="flex gap-2 items-end">
+          <textarea
+            value={input}
+            onChange={e => setInput(e.target.value)}
+            onKeyDown={handleKey}
+            placeholder="Ask about this research..."
+            rows={1}
+            disabled={loading}
+            className="flex-1 input-field resize-none text-xs py-2.5 min-h-[38px] max-h-24 overflow-y-auto leading-relaxed"
+            onInput={e => {
+              e.target.style.height = 'auto'
+              e.target.style.height = Math.min(e.target.scrollHeight, 96) + 'px'
+            }}
+          />
+          <button
+            onClick={handleSend}
+            disabled={!input.trim() || loading}
+            className={`w-9 h-9 rounded flex items-center justify-center transition-all shrink-0
+              ${input.trim() && !loading
+                ? 'bg-accent text-void shadow-[0_0_12px_rgba(0,212,255,0.3)] hover:bg-white'
+                : 'bg-panel border border-border text-mist cursor-not-allowed'
+              }`}
+          >
+            <Send size={13} />
+          </button>
+        </div>
+      </div>
+    </motion.div>
+  )
+}
+
+// â”€â”€â”€ Main Dashboard Page â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 export default function DashboardPage() {
-  // â”€â”€ Context (shared with GraphPage, persists across reloads) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // â”€â”€ Shared context â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const {
     results,
     loading,
@@ -5148,219 +6027,393 @@ export default function DashboardPage() {
     clearResults,
   } = useResearch()
 
-  // â”€â”€ Local UI state only (not shared) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // â”€â”€ Local UI state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const [topic, setTopic] = useState('')
   const [maxResults, setMaxResults] = useState(5)
+  const [showHistory, setShowHistory] = useState(false)
 
-  // â”€â”€ Handlers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // Right-panel chat state
+  const [chatOpen, setChatOpen] = useState(false)
+  const [chatPrompt, setChatPrompt] = useState(null)
+
+  // â”€â”€ Handlers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const handleAnalyze = async (e) => {
     e?.preventDefault()
     const trimmedTopic = topic.trim()
     if (!trimmedTopic || loading) return
     try {
       await analyzeTopic(trimmedTopic, maxResults)
+      setShowHistory(false)
     } catch {
-      // error state is already set inside ResearchContext
+      // error is already set inside ResearchContext
     }
   }
 
   const handleHistoryClick = (item) => {
     setTopic(item.topic)
     analyzeTopic(item.topic, maxResults).catch(() => {})
+    setShowHistory(false)
   }
 
-  // â”€â”€ Derived display data â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // Open the chat panel, optionally with a prefilled prompt
+  const handleOpenChat = useCallback((prompt = null) => {
+    setChatPrompt(prompt)
+    setChatOpen(true)
+  }, [])
+
+  const handleCloseChat = useCallback(() => {
+    setChatOpen(false)
+    setChatPrompt(null)
+  }, [])
+
+  // "Explore with AI" from GapList â€” opens panel instead of navigating
+  const handleResearchGap = useCallback((gap, keywords) => {
+    const prompt = `Research this gap: ${gap}\n\nKeywords: ${keywords.join(', ')}\n\nSuggest future work and unexplored opportunities.`
+    handleOpenChat(prompt)
+  }, [handleOpenChat])
+
+  // â”€â”€ Derived display data â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const clusters = results?.clusters || []
   const papers   = results?.papers   || []
   const summary  = results?.analysis?.summary || results?.summary || ''
   const gapText  = results?.analysis?.gap_analysis || ''
   const insights = results?.analysis?.insights || results?.insights || []
 
-  // â”€â”€ Render â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // â”€â”€ Render â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   return (
-    <div className="flex-1 overflow-y-auto">
-      <div className="max-w-6xl mx-auto px-6 py-8 space-y-8">
+    <>
+      {/* â”€â”€ Main content (shifts left when chat panel opens) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
+      <motion.div
+        className="flex-1 overflow-y-auto bg-gradient-to-b from-background to-panel/30"
+        animate={{ marginRight: chatOpen ? 380 : 0 }}
+        transition={{ type: 'spring', stiffness: 300, damping: 30 }}
+      >
+        <div className="max-w-7xl mx-auto px-6 py-8 space-y-8">
 
-        {/* Header */}
-        <motion.div
-          initial={{ opacity: 0, y: -10 }}
-          animate={{ opacity: 1, y: 0 }}
-        >
-          <h1 className="font-display font-bold text-2xl text-text-primary">
-            Research Dashboard
-          </h1>
-          <p className="text-sm text-mist mt-1">
-            Analyze any topic to uncover papers, clusters, and gaps
-          </p>
-        </motion.div>
-
-        {/* Search bar */}
-        <motion.form
-          onSubmit={handleAnalyze}
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.1 }}
-          className="flex gap-3 items-end"
-        >
-          <div className="flex-1">
-            <label className="stat-label block mb-1.5">
-              Research Topic
-            </label>
-            <div className="relative">
-              <Search
-                size={14}
-                className="absolute left-3 top-1/2 -translate-y-1/2 text-mist"
-              />
-              <input
-                type="text"
-                value={topic}
-                onChange={e => setTopic(e.target.value)}
-                placeholder="e.g. federated learning privacy, protein folding..."
-                className="input-field pl-9"
-                disabled={loading}
-              />
-            </div>
-          </div>
-
-          <div className="shrink-0">
-            <label className="stat-label block mb-1.5">
-              Max Papers
-            </label>
-            <select
-              value={maxResults}
-              onChange={e => setMaxResults(Number(e.target.value))}
-              className="input-field w-24"
-              disabled={loading}
-            >
-              {[3, 5, 10].map(n => (
-                <option key={n} value={n}>{n}</option>
-              ))}
-            </select>
-          </div>
-
-          <button
-            type="submit"
-            disabled={!topic.trim() || loading}
-            className="btn-primary flex items-center gap-2 shrink-0 h-[42px]"
+          {/* Hero header */}
+          <motion.div
+            initial={{ opacity: 0, y: -20 }}
+            animate={{ opacity: 1, y: 0 }}
+            className="relative"
           >
-            {loading ? (
-              <>
-                <Loader2 size={14} className="animate-spin" />
-                Analyzing...
-              </>
-            ) : (
-              <>
-                <Search size={14} />
-                Analyze
-              </>
-            )}
-          </button>
+            <div className="absolute inset-0 bg-gradient-to-r from-accent/5 via-transparent to-transparent rounded-2xl" />
+            <div className="relative flex items-start justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-3 mb-3">
+                  <div className="w-8 h-8 rounded-lg bg-accent/10 flex items-center justify-center">
+                    <Sparkles size={18} className="text-accent" />
+                  </div>
+                  <h1 className="font-display font-bold text-3xl text-text-primary tracking-tight">
+                    Research Dashboard
+                  </h1>
+                </div>
+                <p className="text-mist text-base max-w-2xl">
+                  Analyze any research topic to discover papers, clusters, and knowledge gaps
+                </p>
+              </div>
 
-          {results && (
-            <button
-              type="button"
-              onClick={clearResults}
-              className="btn-ghost flex items-center gap-2 shrink-0 h-[42px]"
+              {/* AI Chat toggle â€” in the header, always visible */}
+              <button
+                onClick={() => chatOpen ? handleCloseChat() : handleOpenChat()}
+                className={`flex items-center gap-2 px-4 py-2.5 rounded-lg border text-sm font-display font-semibold transition-all shrink-0
+                  ${chatOpen
+                    ? 'bg-accent/10 border-accent/40 text-accent shadow-[0_0_16px_rgba(0,212,255,0.15)]'
+                    : 'bg-panel border-border text-mist hover:border-accent/40 hover:text-accent'
+                  }`}
+              >
+                {chatOpen ? <X size={15} /> : <MessageSquare size={15} />}
+                {chatOpen ? 'Close Chat' : 'AI Chat'}
+                {!chatOpen && (
+                  <ChevronRight size={13} className="opacity-60" />
+                )}
+              </button>
+            </div>
+          </motion.div>
+
+          {/* Search section */}
+          <motion.div
+            initial={{ opacity: 0, y: 20 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ delay: 0.1 }}
+            className="bg-panel/40 backdrop-blur-sm rounded-2xl border border-border p-6"
+          >
+            <form onSubmit={handleAnalyze} className="space-y-4">
+              <div className="flex flex-col md:flex-row gap-4">
+                <div className="flex-1">
+                  <label className="text-xs font-mono text-mist uppercase tracking-wider mb-2 block">
+                    Research Topic
+                  </label>
+                  <div className="relative group">
+                    <Search
+                      size={16}
+                      className="absolute left-4 top-1/2 -translate-y-1/2 text-mist group-focus-within:text-accent transition-colors"
+                    />
+                    <input
+                      type="text"
+                      value={topic}
+                      onChange={e => setTopic(e.target.value)}
+                      placeholder="e.g., federated learning privacy, protein folding, quantum computing..."
+                      className="input-field pl-11 py-3 text-base"
+                      disabled={loading}
+                    />
+                  </div>
+                </div>
+
+                <div className="md:w-40">
+                  <label className="text-xs font-mono text-mist uppercase tracking-wider mb-2 block">
+                    Max Papers
+                  </label>
+                  <select
+                    value={maxResults}
+                    onChange={e => setMaxResults(Number(e.target.value))}
+                    className="input-field py-3"
+                    disabled={loading}
+                  >
+                    {[3, 5, 10].map(n => (
+                      <option key={n} value={n}>{n} papers</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex gap-3 items-end">
+                  <button
+                    type="submit"
+                    disabled={!topic.trim() || loading}
+                    className="btn-primary px-6 py-3 text-base flex items-center gap-2"
+                  >
+                    {loading ? (
+                      <>
+                        <Loader2 size={16} className="animate-spin" />
+                        Analyzing...
+                      </>
+                    ) : (
+                      <>
+                        <Search size={16} />
+                        Analyze Topic
+                      </>
+                    )}
+                  </button>
+
+                  {results && (
+                    <button
+                      type="button"
+                      onClick={clearResults}
+                      className="btn-ghost px-6 py-3 flex items-center gap-2"
+                    >
+                      <RefreshCw size={16} />
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Recent topics (collapsed by default) */}
+              {history.length > 0 && !results && !loading && (
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowHistory(!showHistory)}
+                    className="flex items-center gap-2 text-xs text-mist hover:text-accent transition-colors"
+                  >
+                    <History size={12} />
+                    {showHistory
+                      ? 'Hide recent topics'
+                      : `Show ${history.length} recent topic${history.length > 1 ? 's' : ''}`}
+                  </button>
+
+                  <AnimatePresence>
+                    {showHistory && (
+                      <motion.div
+                        key="history-pills"
+                        initial={{ opacity: 0, height: 0 }}
+                        animate={{ opacity: 1, height: 'auto' }}
+                        exit={{ opacity: 0, height: 0 }}
+                        className="mt-3 flex flex-wrap gap-2"
+                      >
+                        {history.map((item, i) => (
+                          <button
+                            key={i}
+                            onClick={() => handleHistoryClick(item)}
+                            className="inline-flex items-center gap-2 px-3 py-1.5 bg-panel border border-border rounded-lg hover:border-accent/40 hover:text-accent hover:bg-accent/5 transition-all text-sm group"
+                          >
+                            {item.topic}
+                            <ArrowRight
+                              size={12}
+                              className="opacity-0 group-hover:opacity-100 transition-opacity"
+                            />
+                          </button>
+                        ))}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+              )}
+            </form>
+          </motion.div>
+
+          {/* Loading spinner */}
+          {loading && (
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              className="card p-12 text-center"
             >
-              <RefreshCw size={14} />
-              Clear
-            </button>
+              <div className="relative w-20 h-20 mx-auto mb-6">
+                <div className="w-20 h-20 border-2 border-accent/20 border-t-accent rounded-full animate-spin" />
+                <div className="absolute inset-0 flex items-center justify-center">
+                  <Sparkles size={24} className="text-accent animate-pulse" />
+                </div>
+              </div>
+              <h3 className="font-display text-xl text-text-primary mb-3">
+                AI Research Analysis in Progress
+              </h3>
+              <p className="text-mist max-w-md mx-auto">
+                Fetching papers, generating embeddings, clustering topics, and detecting research gaps
+              </p>
+              <div className="mt-6 flex justify-center gap-4">
+                {['Fetching', 'Processing', 'Analyzing', 'Summarizing'].map(step => (
+                  <div key={step} className="flex items-center gap-1 text-xs text-mist">
+                    <div className="w-1.5 h-1.5 rounded-full bg-accent/40 animate-pulse" />
+                    <span>{step}</span>
+                  </div>
+                ))}
+              </div>
+            </motion.div>
           )}
-        </motion.form>
 
-        {/* Loading State */}
-        {loading && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            className="card text-center py-14"
-          >
-            <div className="w-14 h-14 border-2 border-accent border-t-transparent rounded-full animate-spin mx-auto mb-6" />
-            <h3 className="font-display text-xl text-text-primary mb-2">
-              AI Research Analysis Running...
-            </h3>
-            <p className="text-sm text-mist max-w-lg mx-auto">
-              Fetching research papers, generating embeddings,
-              clustering topics, detecting gaps, and creating
-              AI-powered summaries.
-            </p>
-          </motion.div>
-        )}
+          {/* Error */}
+          {error && <ErrorMessage message={error} />}
 
-        {/* Error */}
-        {error && <ErrorMessage message={error} />}
+          {/* Empty state */}
+          {!results && !loading && (
+            <EmptyState
+              icon={Search}
+              title="Ready to explore research?"
+              description="Enter a research topic above to discover papers, clusters, and knowledge gaps across academic literature."
+            />
+          )}
 
-        {/* History pills */}
-        {!results && !loading && history.length > 0 && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-          >
-            <div className="flex items-center gap-2 mb-2">
-              <History size={12} className="text-mist" />
-              <p className="stat-label">Recent Topics</p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {history.map((item, i) => (
-                <button
-                  key={i}
-                  onClick={() => handleHistoryClick(item)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-panel border border-border rounded hover:border-accent/40 hover:text-accent transition-all text-xs font-mono text-mist group"
-                >
-                  {item.topic}
-                  <ArrowRight
-                    size={10}
-                    className="opacity-0 group-hover:opacity-100 transition-opacity"
+          {/* Results */}
+          {results && (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={{ duration: 0.3 }}
+              className="space-y-8"
+            >
+              {/* Topic banner row */}
+              <div className="flex items-center justify-between flex-wrap gap-3 p-4 bg-gradient-to-r from-accent/5 to-transparent rounded-xl border-l-4 border-accent">
+                <div className="flex items-center gap-3">
+                  <div className="w-2 h-2 rounded-full bg-accent animate-pulse" />
+                  <span className="text-xs font-mono text-accent uppercase tracking-wider">
+                    Current Analysis
+                  </span>
+                  <span className="text-base font-display font-semibold text-text-primary">
+                    {currentTopic}
+                  </span>
+                </div>
+                <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-2 text-xs text-mist">
+                    <FileText size={12} />
+                    <span>{papers.length} papers analyzed</span>
+                  </div>
+                  {/* Quick "Ask AI" shortcut â€” opens panel pre-filled */}
+                  <button
+                    onClick={() =>
+                      handleOpenChat(`Summarize what I should know about: ${currentTopic}`)
+                    }
+                    className="flex items-center gap-1.5 px-3 py-1.5 bg-accent/10 border border-accent/30 rounded text-xs text-accent hover:bg-accent/20 transition-all font-mono"
+                  >
+                    <MessageSquare size={11} />
+                    Ask AI
+                  </button>
+                </div>
+              </div>
+
+              <StatsCards results={results} />
+
+              {/* 2-column grid */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+                <div className="space-y-3">
+                  <div className="flex items-center gap-2">
+                    <TrendingUp size={16} className="text-accent" />
+                    <h2 className="font-display font-semibold text-base text-text-primary">
+                      Research Trends
+                    </h2>
+                  </div>
+                  <TrendChart clusters={clusters} />
+                </div>
+
+                <div className="space-y-3">
+                  <div className="flex items-center gap-2">
+                    <PieChart size={16} className="text-accent" />
+                    <h2 className="font-display font-semibold text-base text-text-primary">
+                      Knowledge Gaps
+                    </h2>
+                  </div>
+                  {/*
+                    onResearchGap now opens the in-page chat panel
+                    instead of navigating to /chat
+                  */}
+                  <GapList
+                    clusters={clusters}
+                    gapText={gapText}
+                    onResearchGap={handleResearchGap}
                   />
-                </button>
-              ))}
-            </div>
-          </motion.div>
-        )}
+                </div>
+              </div>
 
-        {/* Empty State */}
-        {!results && !loading && (
-          <EmptyState
-            icon={Search}
-            title="No analysis yet"
-            description="Enter a research topic above to discover papers, clusters, and knowledge gaps."
+              {/* Executive summary */}
+              <div className="space-y-3">
+                <div className="flex items-center gap-2">
+                  <Sparkles size={16} className="text-accent" />
+                  <h2 className="font-display font-semibold text-base text-text-primary">
+                    Executive Summary
+                  </h2>
+                </div>
+                <ResearchSummary summary={summary} papers={papers} />
+              </div>
+
+              {/* Key insights */}
+              <div className="space-y-3">
+                <div className="flex items-center gap-2">
+                  <Sparkles size={16} className="text-accent" />
+                  <h2 className="font-display font-semibold text-base text-text-primary">
+                    Key Insights
+                  </h2>
+                </div>
+                <InsightCards insights={insights} />
+              </div>
+            </motion.div>
+          )}
+        </div>
+      </motion.div>
+
+      {/* â”€â”€ Right-side chat drawer (no page change) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
+      <AnimatePresence>
+        {chatOpen && (
+          <MiniChatPanel
+            key="mini-chat"
+            onClose={handleCloseChat}
+            initialPrompt={chatPrompt}
           />
         )}
+      </AnimatePresence>
 
-        {/* Results */}
-        {results && (
+      {/* Mobile backdrop â€” tap outside to close */}
+      <AnimatePresence>
+        {chatOpen && (
           <motion.div
+            key="chat-backdrop"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
-            transition={{ delay: 0.1 }}
-            className="space-y-6"
-          >
-            {/* Topic label */}
-            <div className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-signal animate-pulse" />
-              <span className="text-xs font-mono text-signal uppercase tracking-widest">
-                Results for:
-              </span>
-              <span className="text-sm font-display font-semibold text-text-primary">
-                {currentTopic}
-              </span>
-            </div>
-
-            <StatsCards results={results} />
-
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <TrendChart clusters={clusters} />
-              <GapList clusters={clusters} gapText={gapText} />
-            </div>
-
-            <ResearchSummary summary={summary} papers={papers} />
-
-            <InsightCards insights={insights} />
-          </motion.div>
+            exit={{ opacity: 0 }}
+            onClick={handleCloseChat}
+            className="fixed inset-0 z-30 bg-void/50 backdrop-blur-sm md:hidden"
+          />
         )}
-
-      </div>
-    </div>
+      </AnimatePresence>
+    </>
   )
 }
 
@@ -6209,6 +7262,895 @@ export default function UploadPage() {
 
 
 ================================================
+FILE: frontend/src/pages/WritingPage.jsx
+================================================
+/**
+ * WritingPage.jsx
+ * Full AI Research Paper Writing Platform
+ *
+ * Layout:
+ *  [Left: Section Nav + Resources] | [Center: TipTap Editor] | [Right: AI Copilot Panel]
+ *
+ * Install required packages first:
+ *   npm install @tiptap/react @tiptap/pm @tiptap/starter-kit @tiptap/extension-placeholder \
+ *               @tiptap/extension-character-count @tiptap/extension-typography \
+ *               @tiptap/extension-text-align @tiptap/extension-underline \
+ *               @tiptap/extension-highlight @tiptap/extension-color \
+ *               @tiptap/extension-text-style
+ */
+
+import { useState, useCallback, useEffect, useRef } from 'react'
+import { motion, AnimatePresence } from 'framer-motion'
+import { useEditor, EditorContent } from '@tiptap/react'
+import {StarterKit} from '@tiptap/starter-kit'
+import {Placeholder} from '@tiptap/extension-placeholder'
+import {CharacterCount} from '@tiptap/extension-character-count'
+import {Typography} from '@tiptap/extension-typography'
+import {TextAlign} from '@tiptap/extension-text-align'
+import {Underline} from '@tiptap/extension-underline'
+import {Highlight} from '@tiptap/extension-highlight'
+import {TextStyle} from '@tiptap/extension-text-style'
+import {
+  FileText, Sparkles, BookOpen, Scale, Quote,
+  ChevronRight, ChevronDown, Send, Copy, Check,
+  Download, Save, RotateCcw, AlertTriangle,
+  AlignLeft, AlignCenter, Bold, Italic,
+  UnderlineIcon, List, ListOrdered, Heading2,
+  Heading3, Wand2, RefreshCw, PanelRight,
+  PanelLeft, Hash, Info, X, Plus,
+  ExternalLink, Loader2, Shield, BookMarked,
+  Cpu,
+} from 'lucide-react'
+import axiosClient from '../api/axiosClient'
+import { useResearch } from '../hooks/useResearch'
+
+// â”€â”€â”€ Constants â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+const SECTIONS = [
+  {
+    id: 'title', label: 'Title & Authors', icon: FileText,
+    placeholder: 'Enter paper title, authors, affiliation, and contact information...',
+    wordTarget: 30,
+    hint: 'Full title, all author names, institutional affiliations, and corresponding author email.',
+  },
+  {
+    id: 'abstract', label: 'Abstract', icon: BookMarked,
+    placeholder: 'Write a concise abstract (150â€“250 words) covering: background, objective, methods, results, and conclusion...',
+    wordTarget: 250,
+    hint: 'IEEE: 150â€“250 words. Must include: problem statement, methodology, key results, and significance.',
+  },
+  {
+    id: 'intro', label: 'Introduction', icon: Hash,
+    placeholder: 'Introduce the research problem, motivation, existing solutions, and your contributions...',
+    wordTarget: 800,
+    hint: 'Establish context, identify the gap, state objectives and contributions clearly.',
+  },
+  {
+    id: 'literature', label: 'Related Work', icon: BookOpen,
+    placeholder: 'Review and critically analyze prior work relevant to your research...',
+    wordTarget: 1000,
+    hint: 'Group papers thematically. Show how your work differs from and builds upon existing literature.',
+  },
+  {
+    id: 'methodology', label: 'Methodology', icon: Hash,
+    placeholder: 'Describe your research design, datasets, tools, algorithms, and experimental setup...',
+    wordTarget: 1200,
+    hint: 'Must be reproducible. Describe every step: data collection, preprocessing, model/method, evaluation metrics.',
+  },
+  {
+    id: 'results', label: 'Results', icon: Hash,
+    placeholder: 'Present your findings with tables, figures, and statistical analysis...',
+    wordTarget: 800,
+    hint: 'Present results objectively without interpretation. Use tables and figures with proper captions.',
+  },
+  {
+    id: 'discussion', label: 'Discussion', icon: Hash,
+    placeholder: 'Interpret results, compare with related work, discuss limitations...',
+    wordTarget: 700,
+    hint: 'Why do results matter? Compare with baselines. Acknowledge limitations and threats to validity.',
+  },
+  {
+    id: 'conclusion', label: 'Conclusion', icon: Hash,
+    placeholder: 'Summarize key contributions, implications, and future research directions...',
+    wordTarget: 400,
+    hint: 'Summarize (don\'t repeat). Emphasize impact and suggest concrete future work.',
+  },
+  {
+    id: 'references', label: 'References', icon: Quote,
+    placeholder: 'Add your references in IEEE format: [1] A. Author, "Title," Journal, vol., no., pp., Year.',
+    wordTarget: 0,
+    hint: 'IEEE style: [1], [2], ... in order of first citation. Use DOI links where available.',
+  },
+]
+
+const COPILOT_ACTIONS = [
+  { id: 'suggest', label: 'Suggestions', icon: Sparkles, desc: 'Get writing tips for this section' },
+  { id: 'expand', label: 'Expand', icon: Wand2, desc: 'Expand and improve your text' },
+  { id: 'rephrase', label: 'Rephrase', icon: RefreshCw, desc: 'Rephrase for clarity' },
+  { id: 'check_format', label: 'Format Check', icon: FileText, desc: 'Check IEEE formatting compliance' },
+  { id: 'legal', label: 'Ethics Check', icon: Shield, desc: 'Check plagiarism & ethics' },
+  { id: 'abstract', label: 'Generate Abstract', icon: BookMarked, desc: 'Auto-generate abstract from paper' },
+  { id: 'outline', label: 'Generate Outline', icon: List, desc: 'Create full paper outline' },
+]
+
+const IEEE_POLICIES_BRIEF = [
+  { title: 'Originality', text: 'All content must be original. Plagiarism and self-plagiarism are prohibited.' },
+  { title: 'Author Responsibility', text: 'All authors must have made substantial intellectual contributions.' },
+  { title: 'Data Integrity', text: 'Fabrication or falsification of data is research misconduct.' },
+  { title: 'Conflict of Interest', text: 'Financial or personal conflicts must be disclosed upfront.' },
+  { title: 'Format', text: 'IEEE two-column, 10pt Times New Roman. Conference papers: max 8 pages.' },
+  { title: 'Citations', text: 'IEEE numeric style [1][2] in order of first appearance in text.' },
+  { title: 'Figures', text: 'Min 300 DPI. Caption below figures, above tables.' },
+  { title: 'Ethics', text: 'Human/animal studies need ethics committee approval statement.' },
+]
+
+// â”€â”€â”€ Utilities â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+function wordCount(html) {
+  const text = html?.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() || ''
+  return text ? text.split(' ').filter(Boolean).length : 0
+}
+
+function downloadAsTxt(sections) {
+  const content = SECTIONS.map(s => {
+    const html = sections[s.id] || ''
+    const text = html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+    return `\n${'='.repeat(60)}\n${s.label.toUpperCase()}\n${'='.repeat(60)}\n\n${text}\n`
+  }).join('\n')
+
+  const blob = new Blob([content], { type: 'text/plain' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = 'research-paper.txt'
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+// â”€â”€â”€ Toolbar â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+function EditorToolbar({ editor }) {
+  if (!editor) return null
+
+  const tools = [
+    { icon: Bold, action: () => editor.chain().focus().toggleBold().run(), active: editor.isActive('bold'), label: 'Bold' },
+    { icon: Italic, action: () => editor.chain().focus().toggleItalic().run(), active: editor.isActive('italic'), label: 'Italic' },
+    { icon: UnderlineIcon, action: () => editor.chain().focus().toggleUnderline().run(), active: editor.isActive('underline'), label: 'Underline' },
+    null, // divider
+    { icon: Heading2, action: () => editor.chain().focus().toggleHeading({ level: 2 }).run(), active: editor.isActive('heading', { level: 2 }), label: 'H2' },
+    { icon: Heading3, action: () => editor.chain().focus().toggleHeading({ level: 3 }).run(), active: editor.isActive('heading', { level: 3 }), label: 'H3' },
+    null,
+    { icon: List, action: () => editor.chain().focus().toggleBulletList().run(), active: editor.isActive('bulletList'), label: 'Bullet List' },
+    { icon: ListOrdered, action: () => editor.chain().focus().toggleOrderedList().run(), active: editor.isActive('orderedList'), label: 'Ordered List' },
+    null,
+    { icon: AlignLeft, action: () => editor.chain().focus().setTextAlign('left').run(), active: editor.isActive({ textAlign: 'left' }), label: 'Align Left' },
+    { icon: AlignCenter, action: () => editor.chain().focus().setTextAlign('center').run(), active: editor.isActive({ textAlign: 'center' }), label: 'Align Center' },
+  ]
+
+  return (
+    <div className="flex items-center gap-0.5 px-3 py-1.5 border-b border-border bg-surface/50 flex-wrap">
+      {tools.map((tool, i) =>
+        tool === null ? (
+          <div key={i} className="w-px h-5 bg-border mx-1" />
+        ) : (
+          <button
+            key={i}
+            onClick={tool.action}
+            title={tool.label}
+            className={`w-7 h-7 flex items-center justify-center rounded text-xs transition-all
+              ${tool.active
+                ? 'bg-accent/20 text-accent border border-accent/30'
+                : 'text-mist hover:text-text-primary hover:bg-panel'
+              }`}
+          >
+            <tool.icon size={13} />
+          </button>
+        )
+      )}
+    </div>
+  )
+}
+
+// â”€â”€â”€ Copilot Response Card â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+function CopilotCard({ response, onInsert, onDismiss }) {
+  const [copied, setCopied] = useState(false)
+
+  const copy = () => {
+    navigator.clipboard.writeText(response.result)
+    setCopied(true)
+    setTimeout(() => setCopied(false), 2000)
+  }
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      className="bg-surface border border-accent/20 rounded-lg overflow-hidden"
+    >
+      <div className="flex items-center justify-between px-3 py-2 border-b border-border bg-accent/5">
+        <div className="flex items-center gap-2">
+          <Cpu size={12} className="text-accent" />
+          <span className="text-xs font-mono text-accent uppercase tracking-wider">
+            {response.action.replace('_', ' ')}
+          </span>
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={copy}
+            className="w-6 h-6 flex items-center justify-center rounded text-mist hover:text-text-primary transition-colors"
+            title="Copy"
+          >
+            {copied ? <Check size={11} className="text-signal" /> : <Copy size={11} />}
+          </button>
+          {onInsert && (
+            <button
+              onClick={() => onInsert(response.result)}
+              className="px-2 py-0.5 rounded bg-accent/10 border border-accent/30 text-accent text-[10px] font-mono hover:bg-accent/20 transition-colors"
+              title="Insert into editor"
+            >
+              Insert
+            </button>
+          )}
+          <button
+            onClick={onDismiss}
+            className="w-6 h-6 flex items-center justify-center rounded text-mist hover:text-ember transition-colors"
+          >
+            <X size={11} />
+          </button>
+        </div>
+      </div>
+      <div className="p-3 max-h-64 overflow-y-auto">
+        <p className="text-xs text-text-primary leading-relaxed whitespace-pre-wrap">
+          {response.result}
+        </p>
+      </div>
+    </motion.div>
+  )
+}
+
+// â”€â”€â”€ Citation Builder â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+function CitationBuilder({ onCite }) {
+  const [form, setForm] = useState({ title: '', authors: '', year: '', journal: '', url: '', format: 'ieee' })
+  const [loading, setLoading] = useState(false)
+  const [result, setResult] = useState(null)
+
+  const generate = async () => {
+    if (!form.title) return
+    setLoading(true)
+    try {
+      const { data } = await axiosClient.post('/api/writing/citation', form)
+      setResult(data.citation)
+    } catch {
+      setResult('Citation generation failed. Please try again.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="grid gap-2">
+        {[
+          { key: 'title', placeholder: 'Paper/Book Title *', label: 'Title' },
+          { key: 'authors', placeholder: 'A. Author, B. Author', label: 'Authors' },
+          { key: 'year', placeholder: '2024', label: 'Year' },
+          { key: 'journal', placeholder: 'IEEE Trans. / Conference Name', label: 'Journal/Conference' },
+          { key: 'url', placeholder: 'https://doi.org/...', label: 'URL/DOI' },
+        ].map(f => (
+          <input
+            key={f.key}
+            value={form[f.key]}
+            onChange={e => setForm(p => ({ ...p, [f.key]: e.target.value }))}
+            placeholder={f.placeholder}
+            className="input-field text-xs py-2"
+          />
+        ))}
+        <select
+          value={form.format}
+          onChange={e => setForm(p => ({ ...p, format: e.target.value }))}
+          className="input-field text-xs py-2"
+        >
+          <option value="ieee">IEEE</option>
+          <option value="apa">APA</option>
+          <option value="mla">MLA</option>
+          <option value="chicago">Chicago</option>
+        </select>
+      </div>
+      <button
+        onClick={generate}
+        disabled={loading || !form.title}
+        className="w-full btn-primary text-xs py-2 flex items-center justify-center gap-2"
+      >
+        {loading ? <Loader2 size={12} className="animate-spin" /> : <Quote size={12} />}
+        Generate Citation
+      </button>
+      {result && (
+        <div className="p-3 bg-surface border border-border rounded text-xs text-text-primary leading-relaxed">
+          <p className="font-mono">{result}</p>
+          <button
+            onClick={() => onCite(result)}
+            className="mt-2 flex items-center gap-1 text-accent hover:underline text-[10px]"
+          >
+            <Plus size={10} /> Insert into References
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// â”€â”€â”€ Main Page â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+export default function WritingPage() {
+  const { currentTopic, results } = useResearch()
+
+  // Section content store: { sectionId: htmlString }
+  const STORAGE_KEY = 'writing_paper_v1'
+  const [sections, setSections] = useState(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY)
+      return saved ? JSON.parse(saved) : {}
+    } catch { return {} }
+  })
+  const [activeSection, setActiveSection] = useState('abstract')
+
+  // Panel state
+  const [leftOpen, setLeftOpen] = useState(true)
+  const [rightOpen, setRightOpen] = useState(true)
+  const [rightTab, setRightTab] = useState('copilot') // copilot | policies | citation
+
+  // Copilot state
+  const [copilotResponses, setCopilotResponses] = useState([])
+  const [copilotLoading, setLoadingCopilot] = useState(false)
+  const [customInstruction, setCustomInstruction] = useState('')
+
+  // Paper meta
+  const [paperTitle, setPaperTitle] = useState('')
+  const paperTopic = paperTitle || currentTopic || 'research paper'
+
+  // Save indicator
+  const [lastSaved, setLastSaved] = useState(null)
+  const saveTimerRef = useRef(null)
+
+  // â”€â”€ TipTap editor â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  const currentSectionMeta = SECTIONS.find(s => s.id === activeSection)
+
+  const editor = useEditor({
+    extensions: [
+      StarterKit,
+      Underline,
+      TextStyle,
+      Highlight,
+      Typography,
+      TextAlign.configure({ types: ['heading', 'paragraph'] }),
+      CharacterCount,
+      Placeholder.configure({
+        placeholder: currentSectionMeta?.placeholder || 'Start writing...',
+      }),
+    ],
+    content: sections[activeSection] || '',
+    onUpdate: ({ editor }) => {
+      const html = editor.getHTML()
+      const updated = { ...sections, [activeSection]: html }
+      setSections(updated)
+
+      // Auto-save with debounce
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = setTimeout(() => {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(updated))
+        setLastSaved(new Date())
+      }, 1200)
+
+      // Extract title if on title section
+      if (activeSection === 'title') {
+        const text = editor.getText().split('\n')[0]
+        if (text.length > 3 && text.length < 200) setPaperTitle(text)
+      }
+    },
+    editorProps: {
+      attributes: {
+        class: 'outline-none prose prose-invert max-w-none min-h-[400px] px-8 py-6 text-sm leading-relaxed',
+      },
+    },
+  })
+
+  // Switch section â€” save current and load new
+  const switchSection = useCallback((sectionId) => {
+    if (editor) {
+      const html = editor.getHTML()
+      setSections(prev => ({ ...prev, [activeSection]: html }))
+    }
+    setActiveSection(sectionId)
+    setCopilotResponses([])
+  }, [editor, activeSection])
+
+  // Load section content when switching
+  useEffect(() => {
+    if (editor && sections[activeSection] !== undefined) {
+      const current = editor.getHTML()
+      if (current !== sections[activeSection]) {
+        editor.commands.setContent(sections[activeSection] || '')
+      }
+    }
+  }, [activeSection]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // â”€â”€ Copilot â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+  const callCopilot = useCallback(async (action) => {
+    setLoadingCopilot(true)
+    setRightOpen(true)
+    setRightTab('copilot')
+    const content = editor?.getText() || ''
+    try {
+      const { data } = await axiosClient.post('/api/writing/assist', {
+        action,
+        section: activeSection,
+        content,
+        context: paperTopic,
+        instruction: action === 'outline' ? customInstruction : '',
+      })
+      setCopilotResponses(prev => [data, ...prev.slice(0, 4)])
+    } catch {
+      setCopilotResponses(prev => [{
+        action,
+        result: 'AI assistant encountered an error. Please try again.',
+        section: activeSection,
+      }, ...prev.slice(0, 4)])
+    } finally {
+      setLoadingCopilot(false)
+    }
+  }, [editor, activeSection, paperTopic, customInstruction])
+
+  const insertIntoEditor = useCallback((text) => {
+    if (!editor) return
+    editor.chain().focus().insertContent(text).run()
+  }, [editor])
+
+  const handleCiteInsert = useCallback((citation) => {
+    setActiveSection('references')
+    setTimeout(() => {
+      editor?.chain().focus().insertContent('\n' + citation + '\n').run()
+    }, 100)
+  }, [editor])
+
+  // â”€â”€ Derived stats â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  const totalWords = Object.values(sections).reduce((sum, html) => sum + wordCount(html), 0)
+  const currentWords = wordCount(sections[activeSection] || '')
+  const sectionTarget = currentSectionMeta?.wordTarget || 0
+
+  // â”€â”€ Render â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  return (
+    <div className="flex h-screen bg-void overflow-hidden">
+
+      {/* â”€â”€ LEFT PANEL: Section Navigator â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
+      <AnimatePresence initial={false}>
+        {leftOpen && (
+          <motion.aside
+            key="left-panel"
+            initial={{ width: 0, opacity: 0 }}
+            animate={{ width: 220, opacity: 1 }}
+            exit={{ width: 0, opacity: 0 }}
+            transition={{ type: 'spring', stiffness: 300, damping: 30 }}
+            className="shrink-0 border-r border-border bg-surface flex flex-col overflow-hidden"
+          >
+            {/* Header */}
+            <div className="px-4 py-4 border-b border-border">
+              <p className="text-xs font-mono text-mist uppercase tracking-wider mb-1">Research Paper</p>
+              <p className="text-sm font-display font-semibold text-text-primary truncate">
+                {paperTitle || 'Untitled Paper'}
+              </p>
+              <div className="flex items-center gap-1.5 mt-2">
+                <div className="flex-1 h-1 bg-border rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-accent transition-all duration-500"
+                    style={{ width: `${Math.min(100, (totalWords / 5000) * 100)}%` }}
+                  />
+                </div>
+                <span className="text-[10px] font-mono text-mist">{totalWords}w</span>
+              </div>
+            </div>
+
+            {/* Section list */}
+            <nav className="flex-1 overflow-y-auto py-2">
+              {SECTIONS.map((section) => {
+                const sWords = wordCount(sections[section.id] || '')
+                const isActive = activeSection === section.id
+                const hasContent = sWords > 0
+                return (
+                  <button
+                    key={section.id}
+                    onClick={() => switchSection(section.id)}
+                    className={`w-full flex items-center gap-3 px-4 py-2.5 text-left transition-all relative group
+                      ${isActive
+                        ? 'bg-accent/10 border-r-2 border-accent text-accent'
+                        : 'text-mist hover:text-text-primary hover:bg-panel'
+                      }`}
+                  >
+                    {isActive && (
+                      <motion.div
+                        layoutId="section-indicator"
+                        className="absolute left-0 top-0 bottom-0 w-0.5 bg-accent"
+                      />
+                    )}
+                    <section.icon size={13} className={isActive ? 'text-accent' : 'text-mist/60'} />
+                    <div className="flex-1 min-w-0">
+                      <p className="text-xs font-display font-semibold leading-none truncate">
+                        {section.label}
+                      </p>
+                      {section.wordTarget > 0 && (
+                        <p className="text-[10px] font-mono text-mist/50 mt-0.5">
+                          {sWords} / {section.wordTarget}w
+                        </p>
+                      )}
+                    </div>
+                    {hasContent && (
+                      <div className="w-1.5 h-1.5 rounded-full bg-signal shrink-0" />
+                    )}
+                  </button>
+                )
+              })}
+            </nav>
+
+            {/* Actions */}
+            <div className="px-3 py-3 border-t border-border space-y-1.5">
+              <button
+                onClick={() => downloadAsTxt(sections)}
+                className="w-full flex items-center gap-2 px-3 py-2 rounded text-mist hover:text-text-primary hover:bg-panel text-xs transition-all"
+              >
+                <Download size={12} />
+                Export as TXT
+              </button>
+              {lastSaved && (
+                <p className="text-[10px] font-mono text-mist/50 text-center">
+                  Saved {lastSaved.toLocaleTimeString()}
+                </p>
+              )}
+            </div>
+          </motion.aside>
+        )}
+      </AnimatePresence>
+
+      {/* â”€â”€ CENTER: Editor â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
+      <div className="flex-1 flex flex-col overflow-hidden min-w-0">
+
+        {/* Editor toolbar */}
+        <div className="flex items-center gap-2 px-4 py-2 border-b border-border bg-surface/80 backdrop-blur shrink-0">
+          {/* Panel toggles */}
+          <button
+            onClick={() => setLeftOpen(v => !v)}
+            className={`w-7 h-7 flex items-center justify-center rounded transition-colors
+              ${leftOpen ? 'text-accent bg-accent/10' : 'text-mist hover:text-text-primary hover:bg-panel'}`}
+            title="Toggle section panel"
+          >
+            <PanelLeft size={14} />
+          </button>
+
+          <div className="w-px h-5 bg-border" />
+
+          {/* Section breadcrumb */}
+          <div className="flex items-center gap-1.5">
+            <span className="text-xs font-mono text-mist">Paper</span>
+            <ChevronRight size={11} className="text-mist/40" />
+            <span className="text-xs font-display font-semibold text-text-primary">
+              {currentSectionMeta?.label}
+            </span>
+          </div>
+
+          {/* Format tools */}
+          <div className="flex-1" />
+          <EditorToolbar editor={editor} />
+          <div className="flex-1" />
+
+          {/* Word count */}
+          <div className="flex items-center gap-2 text-xs font-mono text-mist shrink-0">
+            {sectionTarget > 0 && (
+              <span className={currentWords > sectionTarget * 0.8 ? 'text-signal' : 'text-mist'}>
+                {currentWords}/{sectionTarget}w
+              </span>
+            )}
+          </div>
+
+          <div className="w-px h-5 bg-border" />
+
+          <button
+            onClick={() => setRightOpen(v => !v)}
+            className={`w-7 h-7 flex items-center justify-center rounded transition-colors
+              ${rightOpen ? 'text-accent bg-accent/10' : 'text-mist hover:text-text-primary hover:bg-panel'}`}
+            title="Toggle AI copilot"
+          >
+            <PanelRight size={14} />
+          </button>
+        </div>
+
+        {/* Section hint banner */}
+        {currentSectionMeta?.hint && (
+          <div className="flex items-start gap-2 px-5 py-2 bg-accent/3 border-b border-accent/10 shrink-0">
+            <Info size={12} className="text-accent shrink-0 mt-0.5" />
+            <p className="text-[11px] text-mist leading-relaxed">{currentSectionMeta.hint}</p>
+          </div>
+        )}
+
+        {/* TipTap Editor */}
+        <div
+          className="flex-1 overflow-y-auto bg-void"
+          style={{ fontFamily: '"Times New Roman", Times, serif' }}
+        >
+          {/* IEEE-style paper layout */}
+          <div className="max-w-[720px] mx-auto my-6 bg-[#0d1117] border border-border rounded-lg shadow-2xl overflow-hidden">
+            {/* Paper header strip */}
+            <div className="flex items-center justify-between px-4 py-1.5 bg-surface/50 border-b border-border">
+              <span className="text-[10px] font-mono text-mist/50 uppercase tracking-widest">
+                IEEE Format â€” {currentSectionMeta?.label}
+              </span>
+              <span className="text-[10px] font-mono text-mist/40">{currentWords} words</span>
+            </div>
+
+            <EditorContent editor={editor} />
+          </div>
+
+          {/* Bottom quick-action bar */}
+          <div className="max-w-[720px] mx-auto mb-8 px-4">
+            <div className="flex flex-wrap gap-2 justify-center">
+              {COPILOT_ACTIONS.slice(0, 4).map(action => (
+                <button
+                  key={action.id}
+                  onClick={() => callCopilot(action.id)}
+                  disabled={copilotLoading}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-panel border border-border rounded-full text-xs text-mist hover:border-accent/40 hover:text-accent transition-all"
+                >
+                  <action.icon size={11} />
+                  {action.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* â”€â”€ RIGHT PANEL: AI Copilot â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
+      <AnimatePresence initial={false}>
+        {rightOpen && (
+          <motion.aside
+            key="right-panel"
+            initial={{ width: 0, opacity: 0 }}
+            animate={{ width: 340, opacity: 1 }}
+            exit={{ width: 0, opacity: 0 }}
+            transition={{ type: 'spring', stiffness: 300, damping: 30 }}
+            className="shrink-0 border-l border-border bg-surface flex flex-col overflow-hidden"
+          >
+            {/* Tab bar */}
+            <div className="flex border-b border-border shrink-0">
+              {[
+                { id: 'copilot', label: 'Copilot', icon: Sparkles },
+                { id: 'policies', label: 'Policies', icon: Scale },
+                { id: 'citation', label: 'Citation', icon: Quote },
+              ].map(tab => (
+                <button
+                  key={tab.id}
+                  onClick={() => setRightTab(tab.id)}
+                  className={`flex-1 flex items-center justify-center gap-1.5 py-3 text-xs font-display font-semibold transition-all
+                    ${rightTab === tab.id
+                      ? 'text-accent border-b-2 border-accent bg-accent/5'
+                      : 'text-mist hover:text-text-primary'
+                    }`}
+                >
+                  <tab.icon size={12} />
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {/* â”€â”€ COPILOT TAB â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
+            {rightTab === 'copilot' && (
+              <div className="flex-1 flex flex-col overflow-hidden">
+                {/* Action buttons */}
+                <div className="px-3 pt-3 pb-2 space-y-1.5 border-b border-border shrink-0">
+                  <p className="text-[10px] font-mono text-mist uppercase tracking-widest px-1 mb-2">
+                    Quick Actions â€” {currentSectionMeta?.label}
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {COPILOT_ACTIONS.map(action => (
+                      <button
+                        key={action.id}
+                        onClick={() => callCopilot(action.id)}
+                        disabled={copilotLoading}
+                        title={action.desc}
+                        className="flex items-center gap-2 px-2.5 py-2 bg-panel border border-border rounded-lg text-xs text-mist hover:border-accent/40 hover:text-accent hover:bg-accent/5 transition-all disabled:opacity-50 text-left"
+                      >
+                        <action.icon size={12} className="shrink-0" />
+                        <span className="truncate">{action.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Custom instruction */}
+                <div className="px-3 py-2 border-b border-border shrink-0">
+                  <div className="flex gap-2">
+                    <textarea
+                      value={customInstruction}
+                      onChange={e => setCustomInstruction(e.target.value)}
+                      placeholder="Custom instruction (e.g. 'Make it more concise')..."
+                      rows={2}
+                      className="flex-1 input-field text-xs py-2 resize-none"
+                      onKeyDown={e => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault()
+                          if (customInstruction.trim()) {
+                            callCopilot('custom')
+                            setCustomInstruction('')
+                          }
+                        }
+                      }}
+                    />
+                    <button
+                      onClick={() => {
+                        if (customInstruction.trim()) {
+                          callCopilot('custom')
+                          setCustomInstruction('')
+                        }
+                      }}
+                      disabled={copilotLoading || !customInstruction.trim()}
+                      className={`w-9 h-9 self-end rounded flex items-center justify-center transition-all shrink-0
+                        ${customInstruction.trim() && !copilotLoading
+                          ? 'bg-accent text-void shadow-[0_0_10px_rgba(0,212,255,0.3)] hover:bg-white'
+                          : 'bg-panel border border-border text-mist cursor-not-allowed'
+                        }`}
+                    >
+                      {copilotLoading ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Responses */}
+                <div className="flex-1 overflow-y-auto px-3 py-3 space-y-3">
+                  {copilotLoading && (
+                    <div className="flex items-center gap-3 px-3 py-4 bg-panel border border-border rounded-lg">
+                      <div className="w-6 h-6 rounded-full bg-gold/10 border border-gold/30 flex items-center justify-center shrink-0">
+                        <Cpu size={11} className="text-gold" />
+                      </div>
+                      <div className="flex gap-1">
+                        {[0, 1, 2].map(i => (
+                          <motion.div
+                            key={i}
+                            className="w-1.5 h-1.5 rounded-full bg-accent/50"
+                            animate={{ opacity: [0.3, 1, 0.3] }}
+                            transition={{ duration: 1.2, repeat: Infinity, delay: i * 0.2 }}
+                          />
+                        ))}
+                      </div>
+                      <span className="text-xs text-mist font-mono">Analyzing...</span>
+                    </div>
+                  )}
+
+                  <AnimatePresence>
+                    {copilotResponses.map((resp, i) => (
+                      <CopilotCard
+                        key={i}
+                        response={resp}
+                        onInsert={['expand', 'rephrase', 'abstract', 'outline'].includes(resp.action)
+                          ? insertIntoEditor
+                          : null
+                        }
+                        onDismiss={() => setCopilotResponses(prev => prev.filter((_, j) => j !== i))}
+                      />
+                    ))}
+                  </AnimatePresence>
+
+                  {copilotResponses.length === 0 && !copilotLoading && (
+                    <div className="flex flex-col items-center justify-center h-32 gap-2 text-center">
+                      <Sparkles size={20} className="text-mist/30" />
+                      <p className="text-xs text-mist/50">
+                        Click an action above or type a custom instruction
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* â”€â”€ POLICIES TAB â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
+            {rightTab === 'policies' && (
+              <div className="flex-1 overflow-y-auto px-3 py-4 space-y-4">
+                <div className="flex items-center gap-2 mb-3">
+                  <Scale size={14} className="text-gold" />
+                  <div>
+                    <p className="text-sm font-display font-semibold text-text-primary">IEEE Policies</p>
+                    <p className="text-[10px] text-mist font-mono">Research ethics & format requirements</p>
+                  </div>
+                </div>
+
+                {IEEE_POLICIES_BRIEF.map((policy, i) => (
+                  <div
+                    key={i}
+                    className="p-3 bg-panel border border-border rounded-lg space-y-1"
+                  >
+                    <div className="flex items-center gap-2">
+                      <div className="w-1.5 h-1.5 rounded-full bg-accent" />
+                      <p className="text-xs font-display font-semibold text-text-primary">
+                        {policy.title}
+                      </p>
+                    </div>
+                    <p className="text-xs text-mist leading-relaxed pl-3.5">
+                      {policy.text}
+                    </p>
+                  </div>
+                ))}
+
+                <div className="p-3 bg-ember/5 border border-ember/20 rounded-lg">
+                  <div className="flex items-center gap-2 mb-2">
+                    <AlertTriangle size={12} className="text-ember" />
+                    <p className="text-xs font-semibold text-ember">Plagiarism Warning</p>
+                  </div>
+                  <p className="text-xs text-mist leading-relaxed">
+                    IEEE uses iThenticate for plagiarism detection. Papers with &gt;20% similarity
+                    to existing work are typically rejected. Always cite your sources properly.
+                  </p>
+                </div>
+
+                <a
+                  href="https://journals.ieeeauthorcenter.ieee.org/become-an-ieee-journal-author/publishing-ethics/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex items-center gap-2 text-xs text-accent hover:underline"
+                >
+                  <ExternalLink size={11} />
+                  IEEE Author Ethics Guidelines
+                </a>
+              </div>
+            )}
+
+            {/* â”€â”€ CITATION TAB â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
+            {rightTab === 'citation' && (
+              <div className="flex-1 overflow-y-auto px-3 py-4">
+                <div className="flex items-center gap-2 mb-4">
+                  <Quote size={14} className="text-gold" />
+                  <div>
+                    <p className="text-sm font-display font-semibold text-text-primary">Citation Builder</p>
+                    <p className="text-[10px] text-mist font-mono">IEEE, APA, MLA, Chicago</p>
+                  </div>
+                </div>
+                <CitationBuilder onCite={handleCiteInsert} />
+
+                {/* Research context papers */}
+                {results?.papers?.length > 0 && (
+                  <div className="mt-5 pt-4 border-t border-border">
+                    <p className="text-xs font-mono text-mist uppercase tracking-wider mb-3">
+                      From Your Research ({results.papers.length} papers)
+                    </p>
+                    <div className="space-y-2">
+                      {results.papers.slice(0, 6).map((paper, i) => (
+                        <div key={i} className="p-2 bg-panel border border-border rounded text-xs">
+                          <p className="text-text-primary font-display truncate">{paper.title}</p>
+                          {paper.source && (
+                            <a
+                              href={paper.source}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-accent/70 hover:text-accent text-[10px] font-mono truncate flex items-center gap-1 mt-0.5"
+                            >
+                              <ExternalLink size={9} />
+                              {paper.source.substring(0, 45)}...
+                            </a>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </motion.aside>
+        )}
+      </AnimatePresence>
+    </div>
+  )
+}
+
+
+================================================
 FILE: frontend/src/routes/AppRoutes.jsx
 ================================================
 import { Routes, Route, Navigate } from 'react-router-dom'
@@ -6223,6 +8165,7 @@ import ChatPage from '../pages/ChatPage'
 import UploadPage from '../pages/UploadPage'
 import ResearchDetailsPage from '../pages/ResearchDetailsPage'
 import GraphPage from '../pages/GraphPage'
+import WritingPage from '../pages/WritingPage'
 
 export default function AppRoutes() {
   return (
@@ -6245,6 +8188,8 @@ export default function AppRoutes() {
         <Route path="/upload" element={<UploadPage />} />
         <Route path="/graph" element={<GraphPage />} />
         <Route path="/research/:topic" element={<ResearchDetailsPage />} />
+        {/* AI Research Paper Writing Platform */}
+        <Route path="/writing" element={<WritingPage />} />
       </Route>
 
       {/* Fallback */}

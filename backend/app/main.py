@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
-from app.routes import research, chat, upload, auth, health
+from app.routes import research, chat, upload, auth, health, writing
 from app.core.config import settings
 from app.utils.logger import get_logger
 
@@ -36,6 +36,7 @@ app.include_router(auth.router, prefix="/api/auth", tags=["Auth"])
 app.include_router(research.router, prefix="/api", tags=["Research"])
 app.include_router(upload.router, prefix="/api", tags=["Upload"])
 app.include_router(chat.router, prefix="/api", tags=["Chat"])
+app.include_router(writing.router, prefix="/api", tags=["Writing"])
 
 
 @app.get("/")

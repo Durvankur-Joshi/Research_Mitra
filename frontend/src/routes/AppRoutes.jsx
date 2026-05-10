@@ -10,6 +10,7 @@ import ChatPage from '../pages/ChatPage'
 import UploadPage from '../pages/UploadPage'
 import ResearchDetailsPage from '../pages/ResearchDetailsPage'
 import GraphPage from '../pages/GraphPage'
+import WritingPage from '../pages/WritingPage'
 
 export default function AppRoutes() {
   return (
@@ -32,6 +33,8 @@ export default function AppRoutes() {
         <Route path="/upload" element={<UploadPage />} />
         <Route path="/graph" element={<GraphPage />} />
         <Route path="/research/:topic" element={<ResearchDetailsPage />} />
+        {/* AI Research Paper Writing Platform */}
+        <Route path="/writing" element={<WritingPage />} />
       </Route>
 
       {/* Fallback */}
